@@ -123,3 +123,11 @@ firmware/v4/katapult-deployer/katapult_deployer_v4_CAN_1M.bin,katapult_deployer_
 firmware/v4/katapult-deployer/katapult_deployer_v4_CAN_250K.bin,katapult_deployer_v4_CAN_250K.bin,.bin,5916,firmware_binary,v4
 firmware/v4/katapult-deployer/katapult_deployer_v4_CAN_500K.bin,katapult_deployer_v4_CAN_500K.bin,.bin,5916,firmware_binary,v4
 firmware/v4/katapult-deployer/katapult_deployer_v4_USB.bin,katapult_deployer_v4_USB.bin,.bin,6716,firmware_binary,v4
+firmware/v2-v3/survey/6.4.0/CartographerV3_6.4.0_CAN_1M_full_8kib_offset.bin,CartographerV3_6.4.0_CAN_1M_full_8kib_offset.bin,Cartographer,CAN,Update,v3,6.4.0,1000000,No,
+firmware/v2-v3/survey/6.4.0/CartographerV3_6.4.0_CAN_1M_lite_8kib_offset.bin,CartographerV3_6.4.0_CAN_1M_lite_8kib_offset.bin,Cartographer,CAN,Update,v3,6.4.0,1000000,Yes,
+firmware/v2-v3/survey/6.4.0/CartographerV3_6.4.0_USB_full_8kib_offset.bin,CartographerV3_6.4.0_USB_full_8kib_offset.bin,Cartographer,USB,Update,v3,6.4.0,,No,
+firmware/v2-v3/survey/6.4.0/CartographerV3_6.4.0_USB_lite_8kib_offset.bin,CartographerV3_6.4.0_USB_lite_8kib_offset.bin,Cartographer,USB,Update,v3,6.4.0,,Yes,
+firmware/v4/firmware/6.4.0/CartographerV4_6.4.0_CAN_1M_full_8kib_offset.bin,CartographerV4_6.4.0_CAN_1M_full_8kib_offset.bin,Cartographer,CAN,Update,v4,6.4.0,1000000,No,1.6.0
+firmware/v4/firmware/6.4.0/CartographerV4_6.4.0_CAN_1M_lite_8kib_offset.bin,CartographerV4_6.4.0_CAN_1M_lite_8kib_offset.bin,Cartographer,CAN,Update,v4,6.4.0,1000000,Yes,1.6.0
+firmware/v4/firmware/6.4.0/CartographerV4_6.4.0_USB_full_8kib_offset.bin,CartographerV4_6.4.0_USB_full_8kib_offset.bin,Cartographer,USB,Update,v4,6.4.0,,No,1.6.0
+firmware/v4/firmware/6.4.0/CartographerV4_6.4.0_USB_lite_8kib_offset.bin,CartographerV4_6.4.0_USB_lite_8kib_offset.bin,Cartographer,USB,Update,v4,6.4.0,,Yes,1.6.0
