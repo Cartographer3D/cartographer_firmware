@@ -156,6 +156,16 @@ def by_id(pattern):
     return [os.path.join(BY_ID, n) for n in names if re.search(pattern, n, re.I)]
 
 
+# Firmware 6.3.0 shows up on USB under stock Klipper's name ("usb-Klipper_stm32g431xx_<serial>"),
+# so the name alone cannot tell a Cartographer V4 from any other STM32G431 board. Such a device
+# is offered, but only flashed once the user has confirmed it is the probe.
+RE_GENERIC_USB = r"^usb-Klipper_stm32g431"
+
+
+def is_generic_usb(path):
+    return bool(re.match(RE_GENERIC_USB, os.path.basename(path or "")))
+
+
 def print_state():
     """Klipper print state from Moonraker: {reachable, state, printing}."""
     res = moonraker("/printer/objects/query?print_stats")
@@ -331,14 +341,19 @@ def dfu_status():
 
 def scan_usb():
     """Fallback when the log and config name no probe: what is plugged in?
-    Returns (device path, "by_id" | "katapult" | "", DFU lsusb line)."""
+    Returns (device path, "by_id" | "katapult" | "klipper" | "", DFU lsusb line, generic count).
+    "klipper" is the only generically named STM32G431 Klipper device, which may be a V4 on 6.3.0
+    firmware; with several of them none is picked and the count says how many there were."""
     found = by_id(r"^usb-Cartographer")
     if found:
-        return found[0], "by_id", dfu_device()
+        return found[0], "by_id", dfu_device(), 0
     found = by_id(r"^usb-katapult_stm32(f042|g431|g474)")
     if found:
-        return found[0], "katapult", dfu_device()
-    return "", "", dfu_device()
+        return found[0], "katapult", dfu_device(), 0
+    generic = [p for p in by_id(RE_GENERIC_USB) if is_generic_usb(p)]
+    if len(generic) == 1:
+        return generic[0], "klipper", dfu_device(), 1
+    return "", "", dfu_device(), len(generic)
 
 
 def api_device(url):
@@ -380,10 +395,11 @@ def detect():
     probe, via = "unknown", ""
     quote = lambda s: urllib.parse.quote(s, safe="")
 
-    usb_scan, dfu, scanned = "", "", False
+    usb_scan, dfu, scanned, generic_count = "", "", False, 0
     if not ident["serial"] and not ident["canbus"]:
         scanned = True
-        ident["serial"], usb_scan, dfu = scan_usb()
+        ident["serial"], usb_scan, dfu, generic_count = scan_usb()
+    generic = bool(not ident["canbus"] and is_generic_usb(ident["serial"]))
 
     if ident["serial"] and usb_scan != "katapult" and api_device(
             "%s/q/device_name/%s?update=1" % (API_ROOT, quote(device_name(ident["serial"])))) is not None:
@@ -412,7 +428,7 @@ def detect():
         elif "stm32g431" in low or "stm32g474" in low:
             probe, via = "v4", "moonraker"
 
-    if probe == "unknown" and usb_scan:
+    if probe == "unknown" and (usb_scan or generic):
         name = os.path.basename(ident["serial"]).lower()
         if "stm32f042" in name:
             probe, via = "v3", "usb_name"
@@ -438,6 +454,7 @@ def detect():
         "current_fw": current, "moonraker": res is not None,
         "klippy_log": ident["log"], "section_files": ident["section_files"],
         "usb_scanned": scanned, "usb_scan": usb_scan, "dfu": dfu,
+        "generic": generic, "generic_count": generic_count,
         "plugin": {"raw": raw, "version": triplet},
     }
 
@@ -674,7 +691,17 @@ def job_flash(job, p):
     tool = resolve_flash_tool(job)
 
     if protocol == "USB":
-        carto = by_id("cartographer")
+        # A generically named device (6.3.0 firmware) is only used when the page sends it back
+        # after the user confirmed it, and only while it is still plugged in under that name
+        generic = str(p.get("generic_device") or "")
+        if generic:
+            carto = [d for d in by_id(RE_GENERIC_USB)
+                     if is_generic_usb(d) and os.path.basename(d) == os.path.basename(generic)]
+            if not carto:
+                raise JobError("%s is no longer connected. Nothing was flashed." % os.path.basename(generic))
+            job.log("Flashing the device confirmed as the probe: %s" % carto[0])
+        else:
+            carto = by_id("cartographer")
         dev = usb_enter_katapult(job, carto[0] if carto else "", bool(p.get("allow_katapult")), probe)
         run_flash_tool(job, tool, firmware, ["-d", dev])
         # The page shows the new serial path (it is what goes in the Klipper config after a CAN -> USB switch)

@@ -303,6 +303,10 @@ function home() {
 }
 $("#home").addEventListener("click", home);
 
+// Firmware 6.3.0 uses stock Klipper's USB name, which any STM32G431 board running Klipper shares
+const isGeneric = () => S.flow === "update" && !!(S.det && S.det.generic) && S.link.protocol === "USB";
+const genericWarning = name => note("warn", `<strong>This might not be your probe.</strong><span>Its USB name, <span class="mono">${esc(name)}</span>, is the one Cartographer firmware 6.3.0 uses, but any other STM32G431 board running Klipper (a toolhead board, a mainboard) is named the same way. Flashing probe firmware to another board will stop that board working. Only flash if you are sure this device is your Cartographer.</span>`);
+
 /* ---------------------------------------------------------------- update: detect */
 async function detectStep() {
   show(`${head("Finding your probe")}<div class="card">${busy("Reading the Klipper config and asking Moonraker…")}</div>`, 0);
@@ -318,13 +322,16 @@ async function detectStep() {
   const known = d.probe !== "unknown" && d.protocol !== "unknown";
   const how = { api_usb: "confirmed by the Cartographer3D API from its USB name", api_uuid: "confirmed by the Cartographer3D API from its CAN UUID",
                 moonraker: "Moonraker reports an STM32G431 processor", usb_name: "from the processor named in its USB device name" }[d.via] || (d.probe === "v3" ? "Moonraker reports an STM32F042 processor" : "");
-  const usb = { by_id: "Cartographer found", katapult: "Probe found in the Katapult bootloader" }[d.usb_scan] || "No Cartographer or Katapult device";
+  const usb = { by_id: "Cartographer found", katapult: "Probe found in the Katapult bootloader", klipper: "Possible Cartographer V4 under a generic Klipper name" }[d.usb_scan]
+    || (d.generic_count > 1 ? `${d.generic_count} devices under a generic Klipper name, none picked` : "No Cartographer or Katapult device");
   const link = d.protocol === "CAN" ? `CAN at ${esc(d.can_speed)} baud${d.can_speed_assumed ? " (assumed: Moonraker did not report the bus speed)" : ""}` : esc(d.protocol);
   show(`
     ${head(known ? "Found a Cartographer " + esc(d.probe.toUpperCase()) : "Your probe could not be identified",
            known ? "Check these details match your printer before going on." : "Nothing will be flashed until the probe type and its connection are known.")}
     ${known ? "" : note("warn", `<span>Check that your Klipper config has an <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section with a <code>serial</code> or <code>canbus_uuid</code>, that Klipper has started at least once with it, and that Moonraker is running.</span>`)}
     ${d.usb_scanned && d.usb_scan ? note("warn", `<span>Nothing in klippy.log or the Klipper config names a probe, so this one was found by looking at the USB devices plugged in${d.usb_scan === "katapult" ? ". It is sitting in the Katapult bootloader and can be flashed from there" : ""}. Check it is the probe you mean to flash.</span>`) : ""}
+    ${d.generic ? genericWarning(d.device_name) : ""}
+    ${!d.generic && d.generic_count > 1 ? note("warn", `<span>${d.generic_count} devices named <code>usb-Klipper_stm32g431…</code> are connected. One may be a Cartographer V4 on 6.3.0 firmware, but there is no telling which, so none was picked. Put the probe's <code>serial:</code> in <code>[mcu cartographer]</code>, then look again.</span>`) : ""}
     ${d.dfu ? note("warn", `<span>A device in DFU mode is connected (<span class="mono">${esc(d.dfu)}</span>). If that is your probe, it cannot take a normal update, but it can be recovered from here.</span>`) : ""}
     <div class="card"><dl class="facts">
       <dt>Probe</dt><dd>${d.probe === "unknown" ? "Unknown" : esc(d.probe.toUpperCase()) + (how ? `<span class="muted">, ${esc(how)}</span>` : "")}</dd>
@@ -412,7 +419,7 @@ async function firmwareStep(step) {
 
 /* ---------------------------------------------------------------- shared: review */
 async function reviewStep(step) {
-  const L = S.link, sw = isSwitch(), tousb = S.flow === "tousb", dfu = S.flow === "dfu";
+  const L = S.link, sw = isSwitch(), tousb = S.flow === "tousb", dfu = S.flow === "dfu", generic = isGeneric();
   const printer = (await refreshPill()) || { printing: false };
   show(`
     ${head(sw ? "Check, then replace the bootloader" : "Check, then flash",
@@ -434,12 +441,15 @@ async function reviewStep(step) {
     ${tousb ? note("warn", `<span>Klipper will lose its connection to the probe as soon as the bootloader is replaced, and stays that way until the switch is finished and your config is updated.</span>`) : ""}
     ${dfu ? note("", `<strong>If something goes wrong</strong><span>Put the probe back in DFU mode and run the recovery again. DFU mode is built into the processor and cannot be overwritten.</span>`)
           : note("", `<strong>If something goes wrong</strong><span>A probe with the wrong firmware can almost always be recovered by putting it in DFU mode and flashing the correct file. Entering DFU can take several attempts and needs a USB cable between this host and the probe.</span>`)}
+    ${generic ? genericWarning(S.det.device_name) : ""}
     <label class="check"><input type="checkbox" id="ack">I have read the details above and they match my printer.</label>
+    ${generic ? `<label class="check"><input type="checkbox" id="ack-generic">I am sure <span class="mono">${esc(S.det.device_name)}</span> is my Cartographer probe, not another board.</label>` : ""}
     <div class="actions">
       <button class="btn" id="go" disabled>${sw ? "Replace the bootloader" : "Flash firmware"}</button>
       <button class="btn quiet" id="back">Back</button>
     </div>`, step);
-  $("#ack", stage).addEventListener("change", e => { $("#go", stage).disabled = !e.target.checked || printer.printing; });
+  const acks = [...stage.querySelectorAll("#ack, #ack-generic")];
+  acks.forEach(a => a.addEventListener("change", () => { $("#go", stage).disabled = !acks.every(x => x.checked) || printer.printing; }));
   on("#back", () => firmwareStep(step - 1));
   on("#go", () => sw ? deployerStep() : dfu ? dfuFlashStep() : flashStep(false));
 }
@@ -494,7 +504,9 @@ async function runJob(params, step, title, doneLabel, onDone, onFail) {
 function flashStep(allowKatapult) {
   const L = S.link, sw = isSwitch();
   runJob({ action: "flash", probe: L.probe, protocol: L.protocol, can_speed: L.can_speed, version: S.sel.version, kind: S.sel.kind,
-           can_interface: S.sel.iface, uuid: L.uuid, allow_katapult: allowKatapult },
+           can_interface: S.sel.iface, uuid: L.uuid, allow_katapult: allowKatapult,
+           // only reached through the review step, where a generic device has its own confirmation
+           generic_device: isGeneric() && !allowKatapult ? S.det.serial : "" },
     sw ? 4 : 2, "Flashing firmware " + S.sel.version, sw ? "Finish" : "Continue", finishStep,
     (e, after) => {
       if (e.code !== "katapult_only") return;
@@ -523,7 +535,9 @@ async function finishStep(job) {
       : sw ? `<section class="card"><h3>Update your Klipper config</h3>
         <p>In the probe's <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section, replace the <code>serial:</code> line with:</p>
         ${cmd("canbus_uuid: " + L.uuid)}<p class="muted">Then save and restart Klipper from your printer's interface.</p></section>`
-      : `<section class="card" id="restart"><h3>Restart Klipper firmware</h3>${busy("Checking whether the printer is busy…")}</section>`}
+      : `${isGeneric() && dev && dev !== S.det.serial ? `<section class="card"><h3>Update your Klipper config</h3>
+        <p>The probe has a new USB name with this firmware. In its <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section, set this before restarting Klipper:</p>
+        ${cmd("serial: " + dev)}</section>` : ""}<section class="card" id="restart"><h3>Restart Klipper firmware</h3>${busy("Checking whether the printer is busy…")}</section>`}
     <section class="card" id="report">
       <div class="group"><h3>Send an anonymous usage report?</h3>
         <p class="muted">It shows us which firmware, connection and build are common, so support and testing go where they matter. This is everything that would be sent.</p></div>

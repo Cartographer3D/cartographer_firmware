@@ -239,6 +239,17 @@ _find_by_id() {
     return 1
 }
 
+# Firmware 6.3.0 shows up on USB under stock Klipper's name ("usb-Klipper_stm32g431xx_<serial>"),
+# so the name alone cannot tell a Cartographer V4 from any other STM32G431 board. Such a device
+# is offered, but only flashed after the user confirms it is the probe (FWU_GENERIC_USB=yes).
+_GENERIC_USB_RE='^usb-Klipper_stm32g431'
+FWU_GENERIC_USB=""
+FWU_GENERIC_COUNT=0
+
+_is_generic_usb_name() {
+    [[ "${1##*/}" =~ $_GENERIC_USB_RE ]]
+}
+
 device_name_from_serial_path() {
     local s="$1"
     if [[ "$s" =~ /serial/by-id/([^[:space:]]+) ]]; then
@@ -425,18 +436,35 @@ PY
 # Fallback for when klippy.log and the config name no probe: look at what is plugged in.
 #   FWU_USB_SCAN  by_id    - a running Cartographer in /dev/serial/by-id (CARTO_SERIAL is set to it)
 #                 katapult - a probe-type MCU sitting in the Katapult bootloader (CARTO_SERIAL set)
+#                 klipper  - the only generically named STM32G431 Klipper device, which may be a
+#                            V4 on 6.3.0 firmware (CARTO_SERIAL set). With several of them none
+#                            is picked; FWU_GENERIC_COUNT says how many there were.
 #   FWU_DFU_DEVICE         - the lsusb line of an STM32 in DFU mode (0483:df11), if there is one
 scan_usb_for_probe() {
-    local dev d
+    local dev d f generic=""
     FWU_USB_SCAN=""
     FWU_DFU_DEVICE=""
+    FWU_GENERIC_COUNT=0
 
     dev="$(_find_by_id '^usb-Cartographer' || true)"
     if [[ -n "$dev" ]]; then
         FWU_USB_SCAN="by_id"
     else
         dev="$(_find_by_id '^usb-katapult_stm32(f042|g431|g474)' || true)"
-        [[ -n "$dev" ]] && FWU_USB_SCAN="katapult"
+        if [[ -n "$dev" ]]; then
+            FWU_USB_SCAN="katapult"
+        else
+            for f in /dev/serial/by-id/*; do
+                if [[ -e "$f" ]] && _is_generic_usb_name "$f"; then
+                    generic="$f"
+                    FWU_GENERIC_COUNT=$((FWU_GENERIC_COUNT + 1))
+                fi
+            done
+            if ((FWU_GENERIC_COUNT == 1)); then
+                dev="$generic"
+                FWU_USB_SCAN="klipper"
+            fi
+        fi
     fi
     [[ -n "$dev" ]] && CARTO_SERIAL="$dev"
 
@@ -548,7 +576,12 @@ detect_probe() {
     # Nothing in the log or config: fall back to what is actually plugged in
     FWU_USB_SCAN=""
     FWU_DFU_DEVICE=""
+    FWU_GENERIC_USB=""
+    FWU_GENERIC_COUNT=0
     if [[ -z "$CARTO_SERIAL" && -z "$CARTO_CANBUS" ]]; then scan_usb_for_probe; fi
+    if [[ -z "$CARTO_CANBUS" && -n "$CARTO_SERIAL" ]] && _is_generic_usb_name "$CARTO_SERIAL"; then
+        FWU_GENERIC_USB="yes"
+    fi
 
     # The Cartographer3D API knows every V4 by USB device name or CAN uuid
     if [[ -n "$CARTO_SERIAL" && "$FWU_USB_SCAN" != katapult ]] &&
@@ -585,7 +618,7 @@ detect_probe() {
     fi
 
     # A device found by the USB scan carries its MCU type in its name
-    if [[ "$DETECTED_PROBE" == unknown && -n "$FWU_USB_SCAN" ]]; then
+    if [[ "$DETECTED_PROBE" == unknown && (-n "$FWU_USB_SCAN" || "$FWU_GENERIC_USB" == yes) ]]; then
         shopt -s nocasematch
         if [[ "${CARTO_SERIAL##*/}" == *stm32f042* ]]; then
             DETECTED_PROBE="v3"
@@ -829,7 +862,16 @@ show_probe_detection() {
                 box_row '  /dev/serial/by-id: probe in the Katapult bootloader'
                 box_row "  $(_trunc "${CARTO_SERIAL##*/}" $((_BOX_INNER - 2)))"
                 ;;
-            *) box_row '  /dev/serial/by-id: no Cartographer or Katapult device' ;;
+            klipper)
+                box_row '  /dev/serial/by-id: possible Cartographer V4 (generic name)'
+                box_row "  $(_trunc "${CARTO_SERIAL##*/}" $((_BOX_INNER - 2)))"
+                ;;
+            *)
+                box_row '  /dev/serial/by-id: no Cartographer or Katapult device'
+                if ((FWU_GENERIC_COUNT > 1)); then
+                    box_text "${FWU_GENERIC_COUNT} devices named usb-Klipper_stm32g431... are connected. One may be a Cartographer V4 on 6.3.0 firmware, but there is no telling which, so none was picked. Put the probe's serial: in [mcu cartographer] and run this again."
+                fi
+                ;;
         esac
         if [[ -n "$FWU_DFU_DEVICE" ]]; then
             box_row "${C_RED}  lsusb: a device in DFU mode is connected (0483:df11)${C_BODY}"
@@ -884,6 +926,12 @@ show_probe_detection() {
             fi
             ;;
     esac
+    if [[ "$FWU_GENERIC_USB" == yes ]]; then
+        box_row
+        box_row "${C_RED}${C_BOLD}  WARNING: THIS MIGHT NOT BE YOUR PROBE${C_BODY}"
+        box_text "Its USB name (usb-Klipper_stm32g431...) is the one Cartographer firmware 6.3.0 uses, but so does any other STM32G431 board running Klipper, such as a toolhead or mainboard. Flashing probe firmware to another board will stop it working."
+        box_text "Only flash if you are sure this device is your Cartographer."
+    fi
     box_row
     box_rule
     echo ""
@@ -1172,7 +1220,7 @@ _run_flash_tool() {
 
 # Flash the selected .bin with the Katapult flash tool (USB: enter bootloader first)
 perform_firmware_flash() {
-    local fw_bin uuid_hex
+    local fw_bin uuid_hex carto
     if [[ -z "$FWU_FW_SELECTED_PATH" ]]; then
         echo "No firmware path selected; skipping flash."
         return 1
@@ -1186,7 +1234,23 @@ perform_firmware_flash() {
 
     case "$FWU_PROTOCOL" in
         USB)
-            usb_enter_katapult "$(_find_by_id cartographer || true)" || return 1
+            if [[ "$FWU_GENERIC_USB" == yes && -e "$CARTO_SERIAL" ]]; then
+                # Generic Klipper name (6.3.0 firmware): never flashed without an explicit YES
+                echo "${C_RED}${C_BOLD}WARNING: this device MIGHT NOT be your probe.${C_RESET}"
+                echo "  ${CARTO_SERIAL}"
+                echo "  Its name does not say it is a Cartographer: any STM32G431 board running Klipper"
+                echo "  (a toolhead board, a mainboard) is named the same way. Flashing probe firmware"
+                echo "  to another board will stop that board working."
+                _ask "  Only continue if you are sure. Type YES to flash this device: "
+                if [[ "$REPLY" != YES ]]; then
+                    echo "  Nothing was flashed."
+                    return 1
+                fi
+                carto="$CARTO_SERIAL"
+            else
+                carto="$(_find_by_id cartographer || true)"
+            fi
+            usb_enter_katapult "$carto" || return 1
             echo "Flashing ${fw_bin##*/} via Katapult (${KATAPULT_DEV##*/}) ..."
             _run_flash_tool "$fw_bin" -d "$KATAPULT_DEV" || return 1
             ;;
@@ -1300,6 +1364,23 @@ show_thanks_and_optional_stats() {
 # Flow 1: update the firmware on an installed probe
 # ----------------------------------------------------------------------------------------
 
+# A probe flashed from 6.3.0's generic USB name comes back as usb-Cartographer_..., which the
+# serial: line in the Klipper config has to follow.
+_report_new_usb_name() {
+    local dev="" i
+    for ((i = 0; i < 10; i++)); do
+        sleep 1
+        dev="$(_find_by_id '^usb-Cartographer_' || true)"
+        [[ -n "$dev" ]] && break
+    done
+    [[ -n "$dev" && "$dev" != "$CARTO_SERIAL" ]] || return 0
+    echo ""
+    echo "${C_BOLD}  The probe has a new USB name with this firmware.${C_RESET} Before restarting Klipper, set"
+    echo "  this in [mcu cartographer] / [mcu scanner]:"
+    echo "    serial: ${dev}"
+    CARTO_SERIAL="$dev"
+}
+
 run_update() {
     detect_probe
     show_probe_detection
@@ -1333,6 +1414,7 @@ run_update() {
         echo "Flashing did not complete; see the messages above. Nothing has been reported."
         return 1
     fi
+    if [[ "$FWU_GENERIC_USB" == yes ]]; then _report_new_usb_name; fi
     offer_firmware_restart
     echo ""
     _pause
