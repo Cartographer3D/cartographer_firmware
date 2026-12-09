@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 #
-# Cartographer3D firmware update helper - guides users through updating probe firmware.
+# Cartographer3D firmware helper - guides users through probe firmware changes.
+#
+#   ./fw_update.sh                   interactive menu
+#   ./fw_update.sh --update          update the firmware on a probe
+#   ./fw_update.sh --switch-to-can   convert a V4 probe from USB to CAN (formerly v4_switch.sh)
 
 set -euo pipefail
 
@@ -20,14 +24,20 @@ readonly _BOX_INNER=90
 readonly _API_BASE="https://api.cartographer3d.com/q/device_name"
 readonly _API_UUID_BASE="https://api.cartographer3d.com/q/uuid"
 readonly _FWU_REPORT_BASE="https://api.cartographer3d.com/report"
+readonly _CSV="${_SCRIPT_DIR}/firmware_list.csv"
+readonly _FW_ROOT="${_SCRIPT_DIR}/firmware"
 
-# Populated by gather_cartographer_identity()
+# ---- Probe identity (gather_cartographer_identity / detect_probe) ----
 CARTO_SERIAL=""
 CARTO_CANBUS=""
-# Which [mcu …] block had canbus_uuid: "cartographer" | "scanner" (empty if unknown)
+# Which [mcu ...] block had canbus_uuid: "cartographer" | "scanner" (empty if unknown)
 CARTO_MCU_SECTION=""
+FWU_KLIPPY_LOG_PATH=""
+FWU_MCU_SECTION_FILES=()
 # From Moonraker object query when on CAN (e.g. 1000000)
 FWU_CANBUS_FREQUENCY=""
+# Semver parsed from Moonraker mcu_version (e.g. 6.1.0 from "CARTOGRAPHER V4 6.1.0")
+CURRENTFW=""
 DETECTED_PROBE="unknown"
 # When V4: api_usb | api_uuid | moonraker
 FWU_V4_VIA=""
@@ -37,57 +47,244 @@ FWU_PROTOCOL="unknown"
 FWU_CAN_SPEED=""
 # yes if CAN baud was defaulted because Moonraker did not report it
 FWU_CAN_SPEED_ASSUMED="no"
-# From firmware_list.csv + lookup_firmware_recommendation()
-FWU_REC_NO_MATCH="1"
-FWU_REC_VERSION=""
-FWU_REC_HAS_FULL="0"
-FWU_REC_HAS_LITE="0"
-FWU_REC_FULL_PATH=""
-FWU_REC_FULL_FILE=""
-FWU_REC_LITE_PATH=""
-FWU_REC_LITE_FILE=""
-# User selection: full | lite
-FWU_FW_SELECTED_KIND=""
-FWU_FW_SELECTED_PATH=""
-FWU_FW_SELECTED_FILE=""
-# Linux CAN net device for flashing (CAN probes only; default can0)
-FWU_CAN_INTERFACE="can0"
-# Distinct firmware_version values from CSV for this probe/link (newline-separated, newest first)
-FWU_VERSIONS_AVAILABLE=""
-FWU_VER_LATEST=""
-# User-chosen firmware_version string (e.g. 6.0.0)
-FWU_FW_VERSION_CHOSEN=""
-# Semver parsed from Moonraker mcu object mcu_version (e.g. 6.1.0 from "CARTOGRAPHER V4 6.1.0")
-CURRENTFW=""
-# Diagnostics for probe screen (yes/no and paths)
-FWU_KLIPPY_LOG_FOUND=""
-FWU_KLIPPY_LOG_PATH=""
-FWU_MCU_SECTION_FOUND=""
-FWU_MCU_SECTION_FILES=""
-# ~/klippy-env pip: full suffix e.g. 1.5.3b2.dev1 (detect_cartographer_plugin_version)
-FWU_PLUGIN_VERSION_RAW=""
-# Leading X.Y.Z parsed from RAW for display/compare (matches pip list semantics)
-FWU_PLUGIN_TRIPLET_DISP=""
-# lookup_firmware_recommendation: CSV row existed but min_plugin_version not met
-FWU_REC_PLUGIN_BLOCKED="0"
-FWU_REC_NEED_PLUGIN=""
-FWU_REC_HAVE_PLUGIN=""
 
-# Trim leading/trailing whitespace (bash)
-_str_trim() {
-    local s="$1"
-    s="${s#"${s%%[![:space:]]*}"}"
-    s="${s%"${s##*[![:space:]]}"}"
-    printf '%s' "$s"
+# ---- Firmware rows for this probe/link, from firmware_list.csv (load_firmware_rows) ----
+# Parallel arrays, newest version first.
+FW_VER=()
+FW_KIND=()
+FW_PATH=()
+FW_MIN=()
+# Distinct versions, newest first
+FWU_VERSIONS=()
+
+# ---- User selection (choose_firmware) ----
+FWU_FW_VERSION_CHOSEN=""
+FWU_REC_FULL_PATH=""
+FWU_REC_LITE_PATH=""
+# full | lite
+FWU_FW_SELECTED_KIND=""
+# Path relative to firmware/
+FWU_FW_SELECTED_PATH=""
+# Linux CAN net device for flashing (CAN probes only)
+FWU_CAN_INTERFACE="can0"
+
+# ---- cartographer3d-plugin in the Klipper venv ----
+# Full version string, e.g. 1.5.3b2.dev1
+FWU_PLUGIN_VERSION_RAW=""
+# Leading X.Y.Z of the above
+FWU_PLUGIN_TRIPLET=""
+# Highest min_plugin_version for the chosen firmware version (empty = none)
+FWU_NEED_PLUGIN=""
+
+# ---- Flash tooling (resolve_flash_tools / usb_enter_katapult) ----
+KLIPPER_DIR="${BASEDIR}/klipper"
+KLIPPY_PY="${KLIPPY_ENV}/bin/python"
+FLASH_TOOL=""
+KATAPULT_DEV=""
+
+# ---- Scratch results returned by helpers (avoids subshells) ----
+_API_JSON=""
+_MOON_JSON=""
+_MOON_BASE=""
+_ASK_EOF=0
+
+# ----------------------------------------------------------------------------------------
+# Terminal UI
+# ----------------------------------------------------------------------------------------
+
+if [[ -t 1 ]]; then
+    C_BOLD=$(tput bold 2>/dev/null || true)
+    C_RESET=$(tput sgr0 2>/dev/null || true)
+    C_ACCENT=$(tput setaf 6 2>/dev/null || true)
+    C_RED=$(tput setaf 1 2>/dev/null || true)
+    C_GREEN=$(tput setaf 2 2>/dev/null || true)
+    C_WHITE=$(tput setaf 7 2>/dev/null || true)
+else
+    C_BOLD="" C_RESET="" C_ACCENT="" C_RED="" C_GREEN="" C_WHITE=""
+fi
+# Highlight for values inside a box, and how to return to the box body colour afterwards
+readonly C_VAL="${C_BOLD}${C_WHITE}"
+readonly C_BODY="${C_RESET}${C_ACCENT}"
+
+# ASCII box only - UTF-8 line-drawing chars break on C/POSIX locale or serial consoles
+_BOX_LINE="$(printf '%*s' "$_BOX_INNER" '')"
+readonly _BOX_LINE="${_BOX_LINE// /-}"
+
+_clear() { clear 2>/dev/null || true; }
+
+box_rule() { printf '%s+%s+%s\n' "$C_ACCENT" "$_BOX_LINE" "$C_RESET"; }
+
+# One box row. $1 may contain the C_* colours above; they are ignored when measuring width so
+# the right-hand border stays aligned. Text wider than the box is cut (use box_text to wrap).
+box_row() {
+    local inner="${1:-}" plain c
+    plain="$inner"
+    for c in "$C_BOLD" "$C_RESET" "$C_ACCENT" "$C_RED" "$C_GREEN" "$C_WHITE"; do
+        [[ -n "$c" ]] && plain="${plain//"$c"/}"
+    done
+    if ((${#plain} > _BOX_INNER)); then
+        plain="${plain:0:_BOX_INNER}"
+        inner="$plain"
+    fi
+    printf '%s|%s%*s%s|%s\n' "$C_ACCENT" "$inner" "$((_BOX_INNER - ${#plain}))" '' "$C_ACCENT" "$C_RESET"
 }
 
+# Word-wrap plain text into box rows (2-space indent).
+box_text() {
+    local -a words=()
+    local word line="" max=$((_BOX_INNER - 4))
+    read -r -a words <<<"$1" || true
+    for word in ${words[@]+"${words[@]}"}; do
+        if [[ -n "$line" ]] && ((${#line} + 1 + ${#word} > max)); then
+            box_row "  $line"
+            line="$word"
+        else
+            line="${line:+$line }$word"
+        fi
+    done
+    if [[ -n "$line" ]]; then box_row "  $line"; fi
+}
+
+# Top rule + centred bold title + rule
+box_open() {
+    local title="$1" pad
+    printf -v pad '%*s' "$(((_BOX_INNER - ${#title}) / 2))" ''
+    box_rule
+    box_row "${pad}${C_BOLD}${title}${C_BODY}"
+    box_rule
+}
+
+_trunc() {
+    local s="$1" max="${2:-$((_BOX_INNER - 4))}"
+    if ((${#s} > max)); then
+        printf '%s' "${s:0:$((max - 3))}..."
+    else
+        printf '%s' "$s"
+    fi
+}
+
+_err() {
+    printf '%sERROR: %s%s\n' "$C_RED" "$1" "$C_RESET"
+    shift
+    local extra
+    for extra in "$@"; do printf '  %s\n' "$extra"; done
+}
+
+# Prompt and read one trimmed line into REPLY. Uses the terminal even when stdin is piped.
+# Never fails; _ASK_EOF=1 when nothing could be read.
+_ask() {
+    REPLY=""
+    _ASK_EOF=0
+    if [[ ! -t 0 ]] && { : </dev/tty; } 2>/dev/null; then
+        read -r -p "$1" REPLY </dev/tty || _ASK_EOF=1
+    else
+        read -r -p "$1" REPLY || _ASK_EOF=1
+    fi
+    REPLY="${REPLY#"${REPLY%%[![:space:]]*}"}"
+    REPLY="${REPLY%"${REPLY##*[![:space:]]}"}"
+    return 0
+}
+
+_pause() { _ask "Press Enter to continue... "; }
+
+# ----------------------------------------------------------------------------------------
+# Small helpers
+# ----------------------------------------------------------------------------------------
+
+# True if version $1 >= $2 (numeric X.Y.Z compare; missing parts count as 0)
+_ver_ge() {
+    local -a a=() b=()
+    local i x y
+    IFS=. read -r -a a <<<"$1" || true
+    IFS=. read -r -a b <<<"$2" || true
+    for i in 0 1 2; do
+        x="${a[i]:-0}"
+        y="${b[i]:-0}"
+        x="${x//[^0-9]/}"
+        y="${y//[^0-9]/}"
+        ((10#${x:-0} > 10#${y:-0})) && return 0
+        ((10#${x:-0} < 10#${y:-0})) && return 1
+    done
+    return 0
+}
+
+_urlencode() {
+    local s="$1" out="" c i
+    local LC_ALL=C
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        case "$c" in
+            [a-zA-Z0-9.~_-]) out+="$c" ;;
+            *)
+                printf -v c '%%%02X' "'$c"
+                out+="$c"
+                ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# First /dev/serial/by-id/ entry whose name matches regex $1 (case-insensitive). Prints full path.
+_find_by_id() {
+    local f
+    shopt -s nocasematch
+    for f in /dev/serial/by-id/*; do
+        if [[ -e "$f" && "${f##*/}" =~ $1 ]]; then
+            shopt -u nocasematch
+            printf '%s' "$f"
+            return 0
+        fi
+    done
+    shopt -u nocasematch
+    return 1
+}
+
+device_name_from_serial_path() {
+    local s="$1"
+    if [[ "$s" =~ /serial/by-id/([^[:space:]]+) ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    elif [[ "$s" == /* ]]; then
+        printf '%s' "${s##*/}"
+    else
+        printf '%s' "$s"
+    fi
+}
+
+# Hex string for flashtool -u (strip colons/dashes, 0x; lower-case)
+_canbus_uuid_for_flash() {
+    local u="$1"
+    u="${u//:/}"
+    u="${u//-/}"
+    u="${u#0x}"
+    u="${u#0X}"
+    printf '%s' "$u" | tr '[:upper:]' '[:lower:]'
+}
+
+# Normalize user input like "1" -> can1, "CAN2" -> can2, "" -> can0
+_normalize_can_if() {
+    local raw
+    raw="$(printf '%s' "$1" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    if [[ -z "$raw" ]]; then
+        printf 'can0'
+    elif [[ "$raw" =~ ^[0-9]+$ ]]; then
+        printf 'can%s' "$raw"
+    else
+        printf '%s' "$raw"
+    fi
+}
+
+# ----------------------------------------------------------------------------------------
+# Probe detection
+# ----------------------------------------------------------------------------------------
+
 # True if file contains [mcu cartographer] or [mcu scanner] (Klipper config dump)
-_klippy_has_cartographer_section() {
+_has_cartographer_section() {
     [[ -f "$1" ]] && grep -qEi '^[[:space:]]*\[mcu[[:space:]]+(cartographer|scanner)\]' "$1" 2>/dev/null
 }
 
+# Prefer a klippy.log that actually contains the probe's [mcu ...] section; else the first one found.
 find_klippy_log() {
-    local p
+    local p first=""
     local -a candidates=(
         "${BASEDIR}/printer_data/logs/klippy.log"
         "${BASEDIR}/klipper_logs/klippy.log"
@@ -96,1824 +293,1746 @@ find_klippy_log() {
         "${BASEDIR}/fluidd_data/logs/klippy.log"
         "${PWD}/klippy.log"
     )
-    # Prefer a log that actually contains [mcu cartographer] / [mcu scanner] (avoid unrelated klippy.log)
     for p in "${candidates[@]}"; do
-        if _klippy_has_cartographer_section "$p"; then
+        [[ -f "$p" ]] || continue
+        [[ -z "$first" ]] && first="$p"
+        if _has_cartographer_section "$p"; then
             printf '%s' "$p"
             return 0
         fi
     done
-    for p in "${candidates[@]}"; do
-        if [[ -f "$p" ]]; then
-            printf '%s' "$p"
-            return 0
-        fi
-    done
-    if [[ -f "${BASEDIR}/printer_data/config/printer.cfg" ]]; then
-        p="${BASEDIR}/printer_data/logs/klippy.log"
-        [[ -f "$p" ]] && {
-            printf '%s' "$p"
-            return 0
-        }
+    # Only walk the tree (slow on big home directories) when no standard location has a log
+    if [[ -z "$first" ]]; then
+        while IFS= read -r p; do
+            [[ -z "$first" ]] && first="$p"
+            if _has_cartographer_section "$p"; then
+                printf '%s' "$p"
+                return 0
+            fi
+        done < <(find "${BASEDIR}" -maxdepth 12 -name 'klippy.log' -type f 2>/dev/null)
     fi
-    while IFS= read -r p; do
-        _klippy_has_cartographer_section "$p" && {
-            printf '%s' "$p"
-            return 0
-        }
-    done < <(find "${BASEDIR}" -maxdepth 12 -name 'klippy.log' -type f 2>/dev/null)
-    p="$(find "${BASEDIR}" -maxdepth 12 -name 'klippy.log' -type f 2>/dev/null | head -1)"
-    if [[ -n "$p" ]]; then
-        printf '%s' "$p"
-        return 0
-    fi
-    return 1
+    [[ -n "$first" ]] || return 1
+    printf '%s' "$first"
 }
 
 # Config files that may hold [mcu cartographer] / serial / canbus_uuid (same idea as web_flasher.py)
 collect_cartographer_config_files() {
-    local f d
+    local base="${BASEDIR}/printer_data/config" f line inc
     local -a out=()
-    f="${BASEDIR}/printer_data/config/printer.cfg"
-    [[ -f "$f" ]] && out+=("$f")
-    d="${BASEDIR}/printer_data/config/CARTOGRAPHER"
-    if [[ -d "$d" ]]; then
-        for f in "$d"/*.cfg; do
-            [[ -f "$f" ]] && out+=("$f")
-        done
-    fi
-    # Simple [include] expansion from printer.cfg
-    if [[ -f "${BASEDIR}/printer_data/config/printer.cfg" ]]; then
-        local base dir inc
-        base="${BASEDIR}/printer_data/config"
+    [[ -f "$base/printer.cfg" ]] && out+=("$base/printer.cfg")
+    for f in "$base"/CARTOGRAPHER/*.cfg; do
+        [[ -f "$f" ]] && out+=("$f")
+    done
+    # Simple one-level [include] expansion from printer.cfg
+    if [[ -f "$base/printer.cfg" ]]; then
         while IFS= read -r line || [[ -n "$line" ]]; do
             [[ "$line" =~ ^[[:space:]]*\[include[[:space:]]+([^]]+)\] ]] || continue
             inc="${BASH_REMATCH[1]%%#*}"
-            inc="$(_str_trim "$inc")"
+            inc="${inc#"${inc%%[![:space:]]*}"}"
+            inc="${inc%"${inc##*[![:space:]]}"}"
             [[ -z "$inc" ]] && continue
-            if [[ "$inc" == *"*"* ]]; then
-                for f in "$base"/$inc; do
-                    [[ -f "$f" ]] && out+=("$f")
-                done
-            else
-                f="$base/$inc"
+            # Unquoted on purpose: include lines may hold globs
+            for f in "$base"/$inc; do
                 [[ -f "$f" ]] && out+=("$f")
-            fi
-        done <"${BASEDIR}/printer_data/config/printer.cfg"
+            done
+        done <"$base/printer.cfg"
     fi
-    # De-dupe while preserving order
+    # Legacy layout
+    [[ -f "${BASEDIR}/klipper_config/printer.cfg" ]] && out+=("${BASEDIR}/klipper_config/printer.cfg")
+    ((${#out[@]})) || return 0
     printf '%s\n' "${out[@]}" | awk '!seen[$0]++'
 }
 
-# Parse [mcu cartographer] / [mcu scanner] blocks: canbus_uuid = … and serial = … (Python; matches Klipper cfg dump)
-parse_cartographer_file() {
-    local logfile="$1"
-    local out
-
-    [[ -f "$logfile" ]] || return 1
-
-    out="$(python3 - "$logfile" <<'PY'
-import re
-import sys
-
-path = sys.argv[1]
-
-
-def parse_blocks(lines):
-    """Match Klipper-style sections: [mcu cartographer] / [mcu scanner] only.
-
-    Use re.search (not re.match) for canbus_uuid / serial: klippy.log often prefixes
-    lines (timestamps, stats, etc.) so the key may not start at column 0.
-    Same idea as web_flasher.py (canbus_uuid\\s*[:=]).
-    """
-    canbus = None
-    serial = None
-    section_for_canbus = None
-    current_section = None
-    in_block = False
-    for line in lines:
-        raw = line.rstrip("\r\n")
-        s = raw.strip()
-        mhdr = re.match(r"^\s*\[mcu\s+(cartographer|scanner)\]", s, re.I)
-        if mhdr:
-            current_section = mhdr.group(1).lower()
-            in_block = True
-            continue
-        if s.startswith("["):
-            if not re.match(r"^\s*\[mcu\s+(cartographer|scanner)\]", s, re.I):
-                in_block = False
-            continue
-        if not in_block:
-            continue
-        if not s or s.startswith("#"):
-            continue
-        m = re.search(r"canbus_uuid\s*[:=]\s*([^\s#]+)", raw, re.I)
-        if m:
-            canbus = m.group(1).strip()
-            section_for_canbus = current_section
-            continue
-        m = re.search(r"serial\s*[:=]\s*(.+)$", raw, re.I)
-        if m:
-            serial = m.group(1).split("#")[0].strip().strip('"').strip("'")
-            continue
-    return canbus, serial, section_for_canbus
-
-
-with open(path, "r", errors="replace") as fh:
-    lines = fh.readlines()
-
-canbus, serial, section_for_canbus = parse_blocks(lines)
-if canbus:
-    print("CANBUS|" + canbus)
-if section_for_canbus:
-    print("SECTION|" + section_for_canbus)
-if serial:
-    print("SERIAL|" + serial)
-PY
-)" || return 0
-
-    [[ -z "$out" ]] && return 0
-    while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-        local tag="${line%%|*}"
-        local val="${line#*|}"
-        [[ -z "$CARTO_CANBUS" && "$tag" == CANBUS ]] && CARTO_CANBUS="$val"
-        [[ -z "$CARTO_MCU_SECTION" && "$tag" == SECTION ]] && CARTO_MCU_SECTION="$val"
-        [[ -z "$CARTO_SERIAL" && "$tag" == SERIAL ]] && CARTO_SERIAL="$val"
-    done <<<"$out"
-    return 0
-}
-
-_append_if_mcu_section() {
-    local f="$1"
-    [[ -f "$f" ]] || return 0
-    _klippy_has_cartographer_section "$f" || return 0
-    if [[ -n "$FWU_MCU_SECTION_FILES" ]] && printf '%s\n' "$FWU_MCU_SECTION_FILES" | grep -Fxq "$f" 2>/dev/null; then
-        return 0
-    fi
-    FWU_MCU_SECTION_FILES="${FWU_MCU_SECTION_FILES:+$FWU_MCU_SECTION_FILES$'\n'}$f"
-}
-
+# Parse [mcu cartographer] / [mcu scanner] blocks from klippy.log and the config files in ONE
+# python run. Within a file the last value wins (klippy.log holds several config dumps); across
+# files the first file that has a value wins (the log reflects what Klipper actually loaded).
 gather_cartographer_identity() {
-    local f path
+    local -a files=()
+    local f log tag val
     CARTO_SERIAL=""
     CARTO_CANBUS=""
     CARTO_MCU_SECTION=""
-    FWU_KLIPPY_LOG_FOUND="no"
     FWU_KLIPPY_LOG_PATH=""
-    FWU_MCU_SECTION_FOUND="no"
-    FWU_MCU_SECTION_FILES=""
+    FWU_MCU_SECTION_FILES=()
 
-    path="$(find_klippy_log 2>/dev/null || true)"
-    if [[ -n "$path" ]]; then
-        FWU_KLIPPY_LOG_FOUND="yes"
-        FWU_KLIPPY_LOG_PATH="$path"
-        parse_cartographer_file "$path"
-        _append_if_mcu_section "$path"
+    log="$(find_klippy_log 2>/dev/null || true)"
+    if [[ -n "$log" ]]; then
+        FWU_KLIPPY_LOG_PATH="$log"
+        files+=("$log")
     fi
-
     while IFS= read -r f; do
-        [[ -z "$f" || ! -f "$f" ]] && continue
-        parse_cartographer_file "$f"
-        _append_if_mcu_section "$f"
+        [[ -n "$f" ]] && files+=("$f")
     done < <(collect_cartographer_config_files)
+    ((${#files[@]})) || return 0
 
-    # If still empty, try printer.cfg alone (non-standard HOME)
-    if [[ -z "$CARTO_SERIAL" && -z "$CARTO_CANBUS" ]]; then
-        for f in "${BASEDIR}/printer_data/config/printer.cfg" "${BASEDIR}/klipper_config/printer.cfg"; do
-            if [[ -f "$f" ]]; then
-                parse_cartographer_file "$f"
-                _append_if_mcu_section "$f"
-            fi
-        done
-    fi
+    while IFS='|' read -r tag val; do
+        case "$tag" in
+            CANBUS) CARTO_CANBUS="$val" ;;
+            SECTION) CARTO_MCU_SECTION="$val" ;;
+            SERIAL) CARTO_SERIAL="$val" ;;
+            HAS) FWU_MCU_SECTION_FILES+=("$val") ;;
+        esac
+    done < <(
+        python3 - "${files[@]}" <<'PY'
+import re
+import sys
 
-    [[ -n "$FWU_MCU_SECTION_FILES" ]] && FWU_MCU_SECTION_FOUND="yes"
+HDR = re.compile(r"^\s*\[mcu\s+(cartographer|scanner)\]", re.I)
+# re.search, not re.match: klippy.log lines can carry a prefix before the key.
+CANBUS = re.compile(r"canbus_uuid\s*[:=]\s*([^\s#]+)", re.I)
+SERIAL = re.compile(r"serial\s*[:=]\s*(.+)$", re.I)
+
+found = {}
+for path in sys.argv[1:]:
+    canbus = serial = section = current = None
+    in_block = has_section = False
+    try:
+        with open(path, "r", errors="replace") as fh:
+            for line in fh:
+                if "[" not in line and not in_block:
+                    continue
+                raw = line.rstrip("\r\n")
+                s = raw.strip()
+                m = HDR.match(s)
+                if m:
+                    current = m.group(1).lower()
+                    in_block = has_section = True
+                    continue
+                if s.startswith("["):
+                    in_block = False
+                    continue
+                if not in_block or not s or s.startswith("#"):
+                    continue
+                m = CANBUS.search(raw)
+                if m:
+                    canbus, section = m.group(1).strip(), current
+                    continue
+                m = SERIAL.search(raw)
+                if m:
+                    serial = m.group(1).split("#")[0].strip().strip('"').strip("'")
+    except OSError:
+        continue
+    if has_section:
+        print("HAS|" + path)
+    for key, val in (("CANBUS", canbus), ("SECTION", section), ("SERIAL", serial)):
+        if val and key not in found:
+            found[key] = val
+            print(key + "|" + val)
+PY
+    )
 }
 
-# Truncate string for box width (ASCII paths; default max scales with _BOX_INNER)
-_fwu_trunc() {
-    local s="$1"
-    local max="${2:-}"
-    [[ -z "$max" ]] && max=$((_BOX_INNER - 4))
-    if ((${#s} > max)); then
-        printf '%s' "${s:0:$((max - 3))}..."
+# Fallback for when klippy.log and the config name no probe: look at what is plugged in.
+#   FWU_USB_SCAN  by_id    - a running Cartographer in /dev/serial/by-id (CARTO_SERIAL is set to it)
+#                 katapult - a probe-type MCU sitting in the Katapult bootloader (CARTO_SERIAL set)
+#   FWU_DFU_DEVICE         - the lsusb line of an STM32 in DFU mode (0483:df11), if there is one
+scan_usb_for_probe() {
+    local dev d
+    FWU_USB_SCAN=""
+    FWU_DFU_DEVICE=""
+
+    dev="$(_find_by_id '^usb-Cartographer' || true)"
+    if [[ -n "$dev" ]]; then
+        FWU_USB_SCAN="by_id"
     else
-        printf '%s' "$s"
+        dev="$(_find_by_id '^usb-katapult_stm32(f042|g431|g474)' || true)"
+        [[ -n "$dev" ]] && FWU_USB_SCAN="katapult"
     fi
+    [[ -n "$dev" ]] && CARTO_SERIAL="$dev"
+
+    FWU_DFU_DEVICE="$(_dfu_devices | head -n 1 || true)"
 }
 
-# Center text in a fixed width (for box titles)
-_fwu_center_line() {
-    local text="$1"
-    local width="${2:-$_BOX_INNER}"
-    local len=${#text}
-    if ((len > width)); then
-        text="${text:0:width}"
-        len=$width
-    fi
-    local left=$(( (width - len) / 2 ))
-    local right=$(( width - len - left ))
-    printf '%*s%s%*s' "$left" '' "$text" "$right" ''
-}
-
-# Strip terminal escapes for display-width math (tput sgr0 often emits \e(B before \e[m; those
-# bytes are invisible but were inflating visible length and misaligning the right | in boxes).
-# CSI: use $'' so \x1b is a real ESC; charset selects must be separate patterns (BRE treats (.) oddly).
-_fwu_strip_ansi_for_width() {
-    printf '%s' "$1" | sed \
-        -e $'s/\x1b\[[0-9:;<=>?]*[a-zA-Z]//g' \
-        -e $'s/\x1b(B//g' \
-        -e $'s/\x1b(0//g' \
-        -e $'s/\x1b)0//g'
-}
-
-# Visible character length (ANSI / charset escapes stripped; width matches terminal display)
-_fwu_visible_len() {
-    local s="$1"
-    local stripped
-    stripped="$(_fwu_strip_ansi_for_width "$s")"
-    printf '%s' "${#stripped}"
-}
-
-# Pad inner to exactly $_BOX_INNER visible columns, then append spaces (ANSI-safe for border alignment)
-_fwu_box_pad_inner() {
-    local inner="$1"
-    local vis pad stripped
-    vis="$(_fwu_visible_len "$inner")"
-    if (( vis > _BOX_INNER )); then
-        stripped="$(_fwu_strip_ansi_for_width "$inner")"
-        printf '%s' "${stripped:0:_BOX_INNER}"
+# One line per STM32 in DFU mode (0483:df11), in lsusb form: "Bus 001 Device 009: ID 0483:df11 ..."
+_dfu_devices() {
+    local d
+    if command -v lsusb >/dev/null 2>&1; then
+        lsusb -d 0483:df11 2>/dev/null || true
         return 0
     fi
-    pad=$((_BOX_INNER - vis))
-    (( pad < 0 )) && pad=0
-    printf '%s%*s' "$inner" "$pad" ''
-}
-
-# One box content row: left border | padded inner | reset (right | aligns across rows)
-_fwu_box_row() {
-    local accent="$1" reset="$2" inner="$3"
-    printf '%s|%s|%s\n' "$accent" "$(_fwu_box_pad_inner "$inner")" "$reset"
-}
-
-device_name_from_serial_path() {
-    local s="$1"
-    if [[ "$s" =~ /dev/serial/by-id/([^[:space:]]+) ]]; then
-        printf '%s' "${BASH_REMATCH[1]}"
-        return 0
-    fi
-    # Rare shorthand paths
-    if [[ "$s" =~ /serial/by-id/([^[:space:]]+) ]]; then
-        printf '%s' "${BASH_REMATCH[1]}"
-        return 0
-    fi
-    if [[ "$s" == /* ]]; then
-        basename "$s"
-        return 0
-    fi
-    printf '%s' "$s"
-}
-
-urlencode_path_segment() {
-    python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$1" 2>/dev/null || printf '%s' "$1"
-}
-
-_api_json_looks_like_cartographer() {
-    local f="$1"
-    [[ -s "$f" ]] && grep -qE '"serial_number"|"device_uuid"|"mcu_type"|"firmware_version"' "$f" 2>/dev/null
-}
-
-query_cartographer_api_v4() {
-    local device_name="$1"
-    local url tmp code enc
-    [[ -z "$device_name" ]] && return 1
-
-    enc="$(urlencode_path_segment "$device_name")"
-    url="${_API_BASE}/${enc}?update=1"
-    tmp="$(mktemp "${TMPDIR:-/tmp}/fwu.XXXXXX")"
-    code="$(curl -sS -o "$tmp" -w "%{http_code}" --connect-timeout 10 --max-time 25 "$url" 2>/dev/null || echo "000")"
-
-    if [[ "$code" == "200" ]] && _api_json_looks_like_cartographer "$tmp"; then
-        rm -f "$tmp"
-        return 0
-    fi
-    rm -f "$tmp"
-    return 1
-}
-
-# CAN: https://api.cartographer3d.com/q/uuid/<hex>?update=1
-query_cartographer_api_v4_by_uuid() {
-    local uuid="$1"
-    local url tmp code enc
-    [[ -z "$uuid" ]] && return 1
-
-    enc="$(urlencode_path_segment "$uuid")"
-    url="${_API_UUID_BASE}/${enc}?update=1"
-    tmp="$(mktemp "${TMPDIR:-/tmp}/fwu.XXXXXX")"
-    code="$(curl -sS -o "$tmp" -w "%{http_code}" --connect-timeout 10 --max-time 25 "$url" 2>/dev/null || echo "000")"
-
-    if [[ "$code" == "200" ]] && _api_json_looks_like_cartographer "$tmp"; then
-        rm -f "$tmp"
-        return 0
-    fi
-    rm -f "$tmp"
-    return 1
-}
-
-# Query Moonraker objects/query for mcu cartographer | mcu scanner (object name without brackets)
-query_moonraker_mcu_object() {
-    local kind="${1:-cartographer}"
-    local tmp code url q
-    tmp="$(mktemp "${TMPDIR:-/tmp}/fwu.XXXXXX")"
-    case "$kind" in
-        scanner) q="mcu%20scanner" ;;
-        cartographer | *) q="mcu%20cartographer" ;;
-    esac
-    for url in \
-        "http://127.0.0.1/printer/objects/query?${q}" \
-        "http://localhost/printer/objects/query?${q}" \
-        "http://127.0.0.1:7125/printer/objects/query?${q}" \
-        "http://localhost:7125/printer/objects/query?${q}"; do
-        code="$(curl -sS -o "$tmp" -w "%{http_code}" --connect-timeout 2 --max-time 8 "$url" 2>/dev/null || echo "000")"
-        if [[ "$code" == "200" ]] && [[ -s "$tmp" ]]; then
-            cat "$tmp"
-            rm -f "$tmp"
-            return 0
+    # No lsusb (some buildroot hosts): read the same ids from sysfs
+    for d in /sys/bus/usb/devices/*; do
+        [[ -r "$d/idVendor" && -r "$d/idProduct" ]] || continue
+        if [[ "$(<"$d/idVendor")" == 0483 && "$(<"$d/idProduct")" == df11 ]]; then
+            printf 'Bus %03d Device %03d: ID 0483:df11 STM32 device in DFU mode\n' \
+                "$((10#$(<"$d/busnum")))" "$((10#$(<"$d/devnum")))"
         fi
     done
-    rm -f "$tmp"
+}
+
+# GET $1; succeed (body in _API_JSON) only for a 200 that looks like a Cartographer device record
+query_cartographer_api() {
+    local out re='"(serial_number|device_uuid|mcu_type|firmware_version)"'
+    _API_JSON=""
+    out="$(curl -sS -w '\n%{http_code}' --connect-timeout 10 --max-time 25 "$1" 2>/dev/null)" || return 1
+    [[ "${out##*$'\n'}" == 200 ]] || return 1
+    out="${out%$'\n'*}"
+    [[ "$out" =~ $re ]] || return 1
+    _API_JSON="$out"
+}
+
+# Call Moonraker: _moonraker <path> [curl args...]; body in _MOON_JSON. The address that answers
+# is remembered in _MOON_BASE so later calls go straight to it.
+_moonraker() {
+    local path="$1" base out
+    shift
+    _MOON_JSON=""
+    # Moonraker's own port first; port 80 only works behind the usual nginx proxy
+    for base in ${_MOON_BASE:-http://127.0.0.1:7125 http://localhost:7125 http://127.0.0.1 http://localhost}; do
+        out="$(curl -sS -w '\n%{http_code}' --connect-timeout 2 --max-time 8 "$@" "${base}${path}" 2>/dev/null)" || continue
+        [[ "${out##*$'\n'}" == 200 ]] || continue
+        out="${out%$'\n'*}"
+        [[ "$out" == *'"result"'* ]] || continue
+        _MOON_BASE="$base"
+        _MOON_JSON="$out"
+        return 0
+    done
     return 1
 }
 
-extract_canbus_frequency() {
-    local json="$1"
-    FWU_CANBUS_FREQUENCY=""
-    [[ -z "$json" ]] && return 1
-    local v
-    v="$(grep -oE '"CANBUS_FREQUENCY"[[:space:]]*:[[:space:]]*[0-9]+' <<<"$json" 2>/dev/null | head -1 | grep -oE '[0-9]+$' || true)"
-    [[ -n "$v" ]] && FWU_CANBUS_FREQUENCY="$v"
+# Moonraker objects/query for "mcu cartographer" | "mcu scanner"; body in _MOON_JSON
+query_moonraker_mcu_object() {
+    if [[ "${1:-}" == scanner ]]; then
+        _moonraker "/printer/objects/query?mcu%20scanner"
+    else
+        _moonraker "/printer/objects/query?mcu%20cartographer"
+    fi
 }
 
-# Parse semver from Moonraker objects/query JSON (mcu_version string, e.g. CARTOGRAPHER V4 6.1.0) -> CURRENTFW
-extract_current_fw_from_moonraker_json() {
-    local json="$1"
-    CURRENTFW=""
-    [[ -z "$json" ]] && return 1
-    CURRENTFW="$(
-        printf '%s' "$json" | python3 -c '
-import json, sys, re
+# After an update Klipper must reconnect to the probe. Offer FIRMWARE_RESTART, but never without
+# asking: it aborts a print that is running.
+offer_firmware_restart() {
+    local state="" re='"state"[[:space:]]*:[[:space:]]*"([^"]*)"'
+    echo ""
+    if ! _moonraker "/printer/objects/query?print_stats"; then
+        echo "  Moonraker is not reachable, so Klipper could not be restarted from here."
+        echo "  Run FIRMWARE_RESTART from your printer's console to start using the new firmware."
+        return 0
+    fi
+    if [[ "$_MOON_JSON" =~ $re ]]; then state="${BASH_REMATCH[1]}"; fi
 
-def find_mcu_version(obj):
-    if isinstance(obj, dict):
-        if "mcu_version" in obj and isinstance(obj["mcu_version"], str):
-            return obj["mcu_version"]
-        for v in obj.values():
-            r = find_mcu_version(v)
-            if r:
-                return r
-    elif isinstance(obj, list):
-        for x in obj:
-            r = find_mcu_version(x)
-            if r:
-                return r
-    return None
+    echo "  Klipper needs a FIRMWARE_RESTART to start using the new probe firmware."
+    if [[ "$state" == printing || "$state" == paused ]]; then
+        echo "${C_RED}${C_BOLD}  WARNING: a print is in progress (${state}). A firmware restart will abort it.${C_RESET}"
+        _ask "  Restart Klipper anyway? Type YES to abort the print and restart: "
+        if [[ "$REPLY" != YES ]]; then
+            echo "  Not restarted. Run FIRMWARE_RESTART from the console when the print has finished."
+            return 0
+        fi
+    else
+        echo "${C_RED}  This stops anything the printer is doing, including a print in progress.${C_RESET}"
+        _ask "  Run FIRMWARE_RESTART now? [y/N] "
+        if [[ "$REPLY" != [Yy]* ]]; then
+            echo "  Not restarted. Run FIRMWARE_RESTART from the console when you are ready."
+            return 0
+        fi
+    fi
 
-try:
-    j = json.load(sys.stdin)
-    raw = find_mcu_version(j)
-    if not raw:
-        sys.exit(1)
-    m = re.search(r"(\d+\.\d+\.\d+)", raw)
-    if not m:
-        m = re.search(r"(\d+\.\d+)", raw)
-    if not m:
-        sys.exit(1)
-    print(m.group(1))
-except Exception:
-    sys.exit(1)
-' 2>/dev/null
-    )" || true
-    [[ -n "${CURRENTFW:-}" ]] || return 1
-    return 0
-}
-
-is_v3_mcu_in_response() {
-    local json="$1"
-    [[ -z "$json" ]] && return 1
-    grep -q 'stm32f042x6' <<<"$json"
-}
-
-# V4 CAN probes: Moonraker object query often reports stm32g431xx (USB path uses REST API instead)
-is_v4_mcu_in_response() {
-    local json="$1"
-    [[ -z "$json" ]] && return 1
-    grep -qiE 'stm32g431|stm32g474' <<<"$json"
+    if _moonraker "/printer/firmware_restart" -X POST; then
+        echo "  FIRMWARE_RESTART sent; Klipper is restarting."
+    else
+        echo "  Could not send FIRMWARE_RESTART. Run it from your printer's console."
+    fi
 }
 
 detect_probe() {
+    local moon_kind="cartographer" raw re
     DETECTED_PROBE="unknown"
     FWU_V4_VIA=""
     FWU_CANBUS_FREQUENCY=""
     CURRENTFW=""
-    local json devname moon_kind
 
     gather_cartographer_identity
+    [[ "$CARTO_MCU_SECTION" == scanner ]] && moon_kind="scanner"
 
-    if [[ -n "$CARTO_SERIAL" ]]; then
-        devname="$(device_name_from_serial_path "$CARTO_SERIAL")"
-        if query_cartographer_api_v4 "$devname"; then
-            DETECTED_PROBE="v4"
-            FWU_V4_VIA="api_usb"
-            moon_kind="${CARTO_MCU_SECTION:-cartographer}"
-            [[ "$moon_kind" != "scanner" && "$moon_kind" != "cartographer" ]] && moon_kind="cartographer"
-            json="$(query_moonraker_mcu_object "$moon_kind" || true)"
-            extract_canbus_frequency "$json" || true
-            extract_current_fw_from_moonraker_json "$json" || true
-            return 0
-        fi
-    fi
+    # Nothing in the log or config: fall back to what is actually plugged in
+    FWU_USB_SCAN=""
+    FWU_DFU_DEVICE=""
+    if [[ -z "$CARTO_SERIAL" && -z "$CARTO_CANBUS" ]]; then scan_usb_for_probe; fi
 
-    if [[ -n "$CARTO_CANBUS" ]]; then
-        if query_cartographer_api_v4_by_uuid "$CARTO_CANBUS"; then
-            DETECTED_PROBE="v4"
-            FWU_V4_VIA="api_uuid"
-            moon_kind="${CARTO_MCU_SECTION:-cartographer}"
-            [[ "$moon_kind" != "scanner" && "$moon_kind" != "cartographer" ]] && moon_kind="cartographer"
-            json="$(query_moonraker_mcu_object "$moon_kind" || true)"
-            extract_canbus_frequency "$json" || true
-            extract_current_fw_from_moonraker_json "$json" || true
-            return 0
-        fi
-    fi
-
-    # Moonraker: use mcu scanner vs mcu cartographer to match config; on CAN also capture CANBUS_FREQUENCY
-    moon_kind="${CARTO_MCU_SECTION:-cartographer}"
-    [[ "$moon_kind" != "scanner" && "$moon_kind" != "cartographer" ]] && moon_kind="cartographer"
-
-    if [[ -n "$CARTO_CANBUS" ]]; then
-        json="$(query_moonraker_mcu_object "$moon_kind" || true)"
-        extract_canbus_frequency "$json" || true
-    else
-        json="$(query_moonraker_mcu_object cartographer || true)"
-    fi
-
-    extract_current_fw_from_moonraker_json "$json" || true
-
-    if is_v3_mcu_in_response "$json"; then
-        DETECTED_PROBE="v3"
-        return 0
-    fi
-    if is_v4_mcu_in_response "$json"; then
+    # The Cartographer3D API knows every V4 by USB device name or CAN uuid
+    if [[ -n "$CARTO_SERIAL" && "$FWU_USB_SCAN" != katapult ]] &&
+        query_cartographer_api "${_API_BASE}/$(_urlencode "$(device_name_from_serial_path "$CARTO_SERIAL")")?update=1"; then
         DETECTED_PROBE="v4"
-        FWU_V4_VIA="moonraker"
-        return 0
+        FWU_V4_VIA="api_usb"
+    elif [[ -n "$CARTO_CANBUS" ]] &&
+        query_cartographer_api "${_API_UUID_BASE}/$(_urlencode "$CARTO_CANBUS")?update=1"; then
+        DETECTED_PROBE="v4"
+        FWU_V4_VIA="api_uuid"
     fi
 
-    return 0
-}
+    # Moonraker: running firmware version, CAN bus speed, and MCU type as the fallback probe check
+    query_moonraker_mcu_object "$moon_kind" || true
+    re='"CANBUS_FREQUENCY"[[:space:]]*:[[:space:]]*([0-9]+)'
+    [[ "$_MOON_JSON" =~ $re ]] && FWU_CANBUS_FREQUENCY="${BASH_REMATCH[1]}"
+    re='"mcu_version"[[:space:]]*:[[:space:]]*"([^"]*)"'
+    if [[ "$_MOON_JSON" =~ $re ]]; then
+        raw="${BASH_REMATCH[1]}"
+        if [[ "$raw" =~ ([0-9]+\.[0-9]+\.[0-9]+) || "$raw" =~ ([0-9]+\.[0-9]+) ]]; then
+            CURRENTFW="${BASH_REMATCH[1]}"
+        fi
+    fi
 
-# CAN vs USB from Klipper config (canbus_uuid wins over serial)
-set_fwu_protocol_and_can() {
+    if [[ "$DETECTED_PROBE" == unknown ]]; then
+        shopt -s nocasematch
+        if [[ "$_MOON_JSON" == *stm32f042x6* ]]; then
+            DETECTED_PROBE="v3"
+        elif [[ "$_MOON_JSON" == *stm32g431* || "$_MOON_JSON" == *stm32g474* ]]; then
+            DETECTED_PROBE="v4"
+            FWU_V4_VIA="moonraker"
+        fi
+        shopt -u nocasematch
+    fi
+
+    # A device found by the USB scan carries its MCU type in its name
+    if [[ "$DETECTED_PROBE" == unknown && -n "$FWU_USB_SCAN" ]]; then
+        shopt -s nocasematch
+        if [[ "${CARTO_SERIAL##*/}" == *stm32f042* ]]; then
+            DETECTED_PROBE="v3"
+            FWU_V4_VIA="usb_name"
+        elif [[ "${CARTO_SERIAL##*/}" == *stm32g431* || "${CARTO_SERIAL##*/}" == *stm32g474* ]]; then
+            DETECTED_PROBE="v4"
+            FWU_V4_VIA="usb_name"
+        fi
+        shopt -u nocasematch
+    fi
+
+    # CAN vs USB from Klipper config (canbus_uuid wins over serial)
     FWU_PROTOCOL="unknown"
     FWU_CAN_SPEED=""
     FWU_CAN_SPEED_ASSUMED="no"
-    if [[ -n "${CARTO_CANBUS:-}" ]]; then
+    if [[ -n "$CARTO_CANBUS" ]]; then
         FWU_PROTOCOL="CAN"
-        case "${FWU_CANBUS_FREQUENCY:-}" in
-            250000 | 500000 | 1000000)
-                FWU_CAN_SPEED="$FWU_CANBUS_FREQUENCY"
-                ;;
+        case "$FWU_CANBUS_FREQUENCY" in
+            250000 | 500000 | 1000000) FWU_CAN_SPEED="$FWU_CANBUS_FREQUENCY" ;;
             *)
                 FWU_CAN_SPEED="1000000"
                 FWU_CAN_SPEED_ASSUMED="yes"
                 ;;
         esac
-    elif [[ -n "${CARTO_SERIAL:-}" ]]; then
+    elif [[ -n "$CARTO_SERIAL" ]]; then
         FWU_PROTOCOL="USB"
     fi
 }
 
+# ----------------------------------------------------------------------------------------
+# Plugin version + firmware table
+# ----------------------------------------------------------------------------------------
+
 detect_cartographer_plugin_version() {
+    local raw=""
     FWU_PLUGIN_VERSION_RAW=""
-    FWU_PLUGIN_TRIPLET_DISP=""
-    local pip_exe="${KLIPPY_ENV}/bin/pip"
-    [[ -x "$pip_exe" ]] || return 0
-    local pline raw
-    pline="$("$pip_exe" list 2>/dev/null | grep -i '^cartographer3d-plugin[[:space:]]' | head -1 || true)"
-    [[ -z "$pline" ]] && return 0
-    raw="$(printf '%s\n' "$pline" | awk '{ print $NF }')"
-    [[ -z "$raw" ]] && return 0
+    FWU_PLUGIN_TRIPLET=""
+    # Package metadata lookup is far quicker than "pip list"; keep pip as the fallback
+    if [[ -x "$KLIPPY_PY" ]]; then
+        raw="$("$KLIPPY_PY" -c 'from importlib.metadata import version; print(version("cartographer3d-plugin"))' 2>/dev/null || true)"
+    fi
+    if [[ -z "$raw" && -x "${KLIPPY_ENV}/bin/pip" ]]; then
+        raw="$("${KLIPPY_ENV}/bin/pip" list 2>/dev/null | awk 'tolower($1) == "cartographer3d-plugin" { print $NF; exit }' || true)"
+    fi
+    [[ -n "$raw" ]] || return 0
     FWU_PLUGIN_VERSION_RAW="$raw"
-    FWU_PLUGIN_TRIPLET_DISP="$(
-        python3 -c "import re, sys; m = re.match(r'^(\d+\.\d+\.\d+)', sys.argv[1]); print(m.group(1) if m else '')" "$raw"
-    )"
-    return 0
+    if [[ "$raw" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then FWU_PLUGIN_TRIPLET="${BASH_REMATCH[1]}"; fi
 }
 
-# After user picks FWU_FW_VERSION_CHOSEN: if CSV min_plugin_version is not met, run pip upgrade.
-fwu_maybe_upgrade_plugin_for_chosen_firmware() {
-    local want="${FWU_FW_VERSION_CHOSEN:-}"
-    local csv="${_SCRIPT_DIR}/firmware_list.csv"
-    local can_arg need_line min_ver pip_exe
+# Which images load_firmware_rows reads: "Update" (firmware only, flashed through Katapult) or
+# "DFU" (combined Katapult + Cartographer images, flashed with dfu-util)
+FWU_PROCESS="Update"
 
-    [[ -n "$want" ]] || return 0
-    [[ -f "$csv" ]] || return 0
-    if [[ "$DETECTED_PROBE" != v3 && "$DETECTED_PROBE" != v4 ]]; then
-        return 0
-    fi
-    if [[ "$FWU_PROTOCOL" != "CAN" && "$FWU_PROTOCOL" != "USB" ]]; then
-        return 0
-    fi
-
-    can_arg="${FWU_CAN_SPEED:-}"
-    need_line="$(
-        python3 - "$DETECTED_PROBE" "$FWU_PROTOCOL" "$can_arg" "$csv" "$want" "${FWU_PLUGIN_VERSION_RAW:-}" <<'PY'
+# Read firmware_list.csv once: every FWU_PROCESS row for DETECTED_PROBE / FWU_PROTOCOL / FWU_CAN_SPEED
+# (USB updates are also limited to the Full or Lite build this host needs), newest version first.
+load_firmware_rows() {
+    local v k p m last=""
+    FW_VER=() FW_KIND=() FW_PATH=() FW_MIN=() FWU_VERSIONS=()
+    [[ -f "$_CSV" ]] || return 1
+    while IFS='|' read -r v k p m; do
+        [[ -n "$v" && -n "$p" ]] || continue
+        FW_VER+=("$v")
+        FW_KIND+=("$k")
+        FW_PATH+=("$p")
+        FW_MIN+=("$m")
+        [[ "$v" != "$last" ]] && FWU_VERSIONS+=("$v")
+        last="$v"
+    done < <(
+        python3 - "$_CSV" "$DETECTED_PROBE" "$FWU_PROTOCOL" "${FWU_CAN_SPEED:-}" "$FWU_USB_BUILD" "$FWU_PROCESS" <<'PY'
 import csv
-import re
 import sys
 
-
-def plugin_triplet_from_pip(ver_raw: str):
-    ver_raw = (ver_raw or "").strip()
-    if not ver_raw:
-        return None
-    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", ver_raw)
-    if not m:
-        return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+path, probe, proto, can_speed, usb_build, process = sys.argv[1:7]
+kind = "Cartographer + Katapult" if process == "DFU" else "Cartographer"
 
 
-def row_min_plugin_tuple(row: dict):
-    s = (row.get("min_plugin_version") or "").strip()
-    if not s:
-        return None
-    parts = s.split(".")
+def vtuple(s):
     try:
-        return tuple(int(p) for p in parts[:3])
+        return tuple(int(p) for p in s.split(".")[:3])
     except ValueError:
         return None
 
 
-probe, proto, can_speed, csv_path = sys.argv[1:5]
-want_ver = (sys.argv[5] if len(sys.argv) > 5 else "").strip()
-plugin_raw = (sys.argv[6] if len(sys.argv) > 6 else "").strip()
-can_speed = (can_speed or "").strip()
-installed_tp = plugin_triplet_from_pip(plugin_raw)
-
-rows: list = []
+rows = []
 try:
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        rdr = csv.DictReader(f)
-        for row in rdr:
-            if row.get("process", "").strip() != "Update":
+    with open(path, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            def g(key):
+                return (row.get(key) or "").strip()
+
+            if (g("process"), g("firmware_type"), g("probe_version"), g("protocol")) != (
+                process, kind, probe, proto):
                 continue
-            if row.get("firmware_type", "").strip() != "Cartographer":
+            speed = g("can_speed")
+            if (speed != can_speed) if proto == "CAN" else bool(speed):
                 continue
-            if row.get("probe_version", "").strip() != probe:
+            lite = g("is_lite").lower() in ("yes", "true", "1", "y")
+            if process != "DFU" and proto == "USB" and lite != (usb_build == "lite"):
                 continue
-            if row.get("protocol", "").strip() != proto:
-                continue
-            cs = row.get("can_speed", "").strip()
-            if proto == "CAN":
-                if cs != can_speed:
-                    continue
-            else:
-                if cs:
-                    continue
-            if row.get("firmware_version", "").strip() != want_ver:
-                continue
-            rows.append(row)
+            need = vtuple(g("min_plugin_version")) if g("min_plugin_version") else None
+            rows.append((
+                vtuple(g("firmware_version")) or (0, 0, 0),
+                g("firmware_version"),
+                "lite" if lite else "full",
+                g("filepath"),
+                ".".join(str(x) for x in need) if need else "",
+            ))
 except OSError:
-    print("OK")
     sys.exit(0)
 
-reqs = [row_min_plugin_tuple(r) for r in rows]
-reqs = [x for x in reqs if x is not None]
-if not reqs:
-    print("OK")
-    sys.exit(0)
-
-strict = max(reqs)
-if installed_tp is not None and installed_tp >= strict:
-    print("OK")
-    sys.exit(0)
-
-print("NEED %d.%d.%d" % strict)
-sys.exit(0)
+rows.sort(key=lambda r: r[3])
+rows.sort(key=lambda r: r[0], reverse=True)
+for r in rows:
+    print("|".join(r[1:]))
 PY
-    )"
+    )
+    ((${#FW_VER[@]}))
+}
 
-    [[ "$need_line" == NEED\ * ]] || return 0
-    min_ver="${need_line#NEED }"
+# Highest min_plugin_version among the rows of version $1 -> FWU_NEED_PLUGIN (empty = no requirement)
+_plugin_requirement_for() {
+    local i
+    FWU_NEED_PLUGIN=""
+    for i in "${!FW_VER[@]}"; do
+        [[ "${FW_VER[i]}" == "$1" && -n "${FW_MIN[i]}" ]] || continue
+        if [[ -z "$FWU_NEED_PLUGIN" ]] || ! _ver_ge "$FWU_NEED_PLUGIN" "${FW_MIN[i]}"; then
+            FWU_NEED_PLUGIN="${FW_MIN[i]}"
+        fi
+    done
+}
+
+_plugin_satisfies() { # $1 = required X.Y.Z (empty = anything goes)
+    # A DFU recovery is not held back by the plugin: the requirement is shown before flashing instead
+    [[ "$FWU_PROCESS" == DFU ]] && return 0
+    [[ -z "$1" ]] && return 0
+    [[ -n "$FWU_PLUGIN_TRIPLET" ]] && _ver_ge "$FWU_PLUGIN_TRIPLET" "$1"
+}
+
+# If the chosen firmware needs a newer cartographer3d-plugin than is installed, upgrade it.
+maybe_upgrade_plugin() {
+    local pip_exe="${KLIPPY_ENV}/bin/pip"
+    _plugin_requirement_for "$FWU_FW_VERSION_CHOSEN"
+    _plugin_satisfies "$FWU_NEED_PLUGIN" && return 0
 
     echo ""
-    printf '%s\n' "  Firmware ${want} needs cartographer3d-plugin ${min_ver} or newer (see min_plugin_version in firmware_list.csv)."
-    printf '%s\n' "  Upgrading cartographer3d-plugin in $KLIPPY_ENV now:"
-    printf '%s\n' "    ${KLIPPY_ENV}/bin/pip install --upgrade cartographer3d-plugin"
+    echo "  Firmware ${FWU_FW_VERSION_CHOSEN} needs cartographer3d-plugin ${FWU_NEED_PLUGIN} or newer (see min_plugin_version in firmware_list.csv)."
+    echo "  Upgrading cartographer3d-plugin in $KLIPPY_ENV now:"
+    echo "    ${pip_exe} install --upgrade cartographer3d-plugin"
     echo ""
-
-    pip_exe="${KLIPPY_ENV}/bin/pip"
     if [[ ! -x "$pip_exe" ]]; then
-        printf '%s\n' "  ERROR: ${pip_exe} not found or not executable. Install or upgrade the plugin manually, then re-run this script."
+        echo "  ERROR: ${pip_exe} not found or not executable. Install or upgrade the plugin manually, then re-run this script."
         return 0
     fi
     if ! "$pip_exe" install --upgrade cartographer3d-plugin; then
-        printf '%s\n' "  WARNING: pip install failed. Fix the error above or upgrade the plugin manually, then retry."
+        echo "  WARNING: pip install failed. Fix the error above or upgrade the plugin manually, then retry."
     fi
     detect_cartographer_plugin_version
-    return 0
 }
 
-enumerate_firmware_versions() {
-    FWU_VERSIONS_AVAILABLE=""
-    FWU_VER_LATEST=""
-    local csv="${_SCRIPT_DIR}/firmware_list.csv"
-    [[ -f "$csv" ]] || return 1
-    if [[ "$DETECTED_PROBE" != v3 && "$DETECTED_PROBE" != v4 ]]; then
-        return 1
-    fi
-    if [[ "$FWU_PROTOCOL" != "CAN" && "$FWU_PROTOCOL" != "USB" ]]; then
-        return 1
-    fi
-    local can_arg="${FWU_CAN_SPEED:-}"
-    FWU_VERSIONS_AVAILABLE="$(
-        python3 - "$DETECTED_PROBE" "$FWU_PROTOCOL" "$can_arg" "$csv" "$FWU_USB_BUILD" <<'PY'
-import csv
-import sys
-
-
-def parse_version(s: str) -> tuple:
-    s = (s or "").strip()
-    if not s:
-        return (0, 0, 0)
-    parts = s.split(".")
-    try:
-        return tuple(int(p) for p in parts[:3])
-    except ValueError:
-        return (0, 0, 0)
-
-
-probe, proto, can_speed, csv_path = sys.argv[1:5]
-can_speed = (can_speed or "").strip()
-rows: list = []
-try:
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        rdr = csv.DictReader(f)
-        for row in rdr:
-            if row.get("process", "").strip() != "Update":
-                continue
-            if row.get("firmware_type", "").strip() != "Cartographer":
-                continue
-            if row.get("probe_version", "").strip() != probe:
-                continue
-            if row.get("protocol", "").strip() != proto:
-                continue
-            cs = row.get("can_speed", "").strip()
-            if proto == "CAN":
-                if cs != can_speed:
-                    continue
-            else:
-                if cs:
-                    continue
-            if proto == "USB" and ((row.get("is_lite") or "").strip().lower() in ("yes", "true", "1", "y")) != (sys.argv[5] == "lite"):
-                continue
-            rows.append(row)
-except OSError:
-    sys.exit(0)
-
-if not rows:
-    sys.exit(0)
-
-versions = sorted({r["firmware_version"].strip() for r in rows}, key=parse_version, reverse=True)
-for v in versions:
-    print(v)
-PY
-    )" || true
-    [[ -n "$FWU_VERSIONS_AVAILABLE" ]] || return 1
-    FWU_VER_LATEST="$(printf '%s\n' "$FWU_VERSIONS_AVAILABLE" | head -1)"
-    return 0
-}
-
-lookup_firmware_recommendation() {
-    local want_ver="${1:-}"
-
-    FWU_REC_NO_MATCH="1"
-    FWU_REC_VERSION=""
-    FWU_REC_HAS_FULL="0"
-    FWU_REC_HAS_LITE="0"
+# Full / Lite files for version $1 that the installed plugin can drive -> FWU_REC_FULL_PATH / FWU_REC_LITE_PATH
+_select_builds_for_version() {
+    local i
     FWU_REC_FULL_PATH=""
-    FWU_REC_FULL_FILE=""
     FWU_REC_LITE_PATH=""
-    FWU_REC_LITE_FILE=""
-    FWU_FW_SELECTED_KIND=""
-    FWU_FW_SELECTED_PATH=""
-    FWU_FW_SELECTED_FILE=""
-    FWU_REC_PLUGIN_BLOCKED="0"
-    FWU_REC_NEED_PLUGIN=""
-    FWU_REC_HAVE_PLUGIN=""
-
-    local csv="${_SCRIPT_DIR}/firmware_list.csv"
-    [[ -f "$csv" ]] || return 0
-
-    if [[ "$DETECTED_PROBE" != v3 && "$DETECTED_PROBE" != v4 ]]; then
-        return 0
-    fi
-    if [[ "$FWU_PROTOCOL" != "CAN" && "$FWU_PROTOCOL" != "USB" ]]; then
-        return 0
-    fi
-
-    local can_arg="${FWU_CAN_SPEED:-}"
-    local plugin_raw="${FWU_PLUGIN_VERSION_RAW:-}"
-    # shellcheck disable=SC1090
-    eval "$(python3 - "$DETECTED_PROBE" "$FWU_PROTOCOL" "$can_arg" "$csv" "$want_ver" "$plugin_raw" "$KLIPPY_ENV" "$FWU_USB_BUILD" <<'PY'
-import csv
-import re
-import shlex
-import sys
-
-
-def parse_version(s: str) -> tuple:
-    s = (s or "").strip()
-    if not s:
-        return (0, 0, 0)
-    parts = s.split(".")
-    try:
-        return tuple(int(p) for p in parts[:3])
-    except ValueError:
-        return (0, 0, 0)
-
-
-def emit(key: str, val: str) -> None:
-    print(f"{key}={shlex.quote(val)}")
-
-
-def is_lite_row(row: dict) -> bool:
-    v = (row.get("is_lite") or "").strip().lower()
-    return v in ("yes", "true", "1", "y")
-
-
-def plugin_triplet_from_pip(ver_raw: str):
-    ver_raw = (ver_raw or "").strip()
-    if not ver_raw:
-        return None
-    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", ver_raw)
-    if not m:
-        return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-
-
-def row_min_plugin_tuple(row: dict):
-    s = (row.get("min_plugin_version") or "").strip()
-    if not s:
-        return None
-    parts = s.split(".")
-    try:
-        return tuple(int(p) for p in parts[:3])
-    except ValueError:
-        return None
-
-
-def row_plugin_ok(installed_tp, row: dict) -> bool:
-    need = row_min_plugin_tuple(row)
-    if need is None:
-        return True
-    if installed_tp is None:
-        return False
-    return installed_tp >= need
-
-
-probe, proto, can_speed, csv_path = sys.argv[1:5]
-want_ver = (sys.argv[5] if len(sys.argv) > 5 else "").strip()
-plugin_raw = (sys.argv[6] if len(sys.argv) > 6 else "").strip()
-can_speed = (can_speed or "").strip()
-installed_tp = plugin_triplet_from_pip(plugin_raw)
-
-rows: list = []
-try:
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        rdr = csv.DictReader(f)
-        for row in rdr:
-            if row.get("process", "").strip() != "Update":
-                continue
-            if row.get("firmware_type", "").strip() != "Cartographer":
-                continue
-            if row.get("probe_version", "").strip() != probe:
-                continue
-            if row.get("protocol", "").strip() != proto:
-                continue
-            cs = row.get("can_speed", "").strip()
-            if proto == "CAN":
-                if cs != can_speed:
-                    continue
-            else:
-                if cs:
-                    continue
-            if proto == "USB" and is_lite_row(row) != (sys.argv[8] == "lite"):
-                continue
-            rows.append(row)
-except OSError as e:
-    emit("FWU_REC_NO_MATCH", "1")
-    emit("FWU_REC_ERR", str(e))
-    sys.exit(0)
-
-if not rows:
-    emit("FWU_REC_NO_MATCH", "1")
-    sys.exit(0)
-
-rows_compatible = [r for r in rows if row_plugin_ok(installed_tp, r)]
-
-if want_ver:
-    rw = [r for r in rows if r["firmware_version"].strip() == want_ver]
-    rw_ok = [r for r in rows_compatible if r["firmware_version"].strip() == want_ver]
-    if not rw:
-        emit("FWU_REC_NO_MATCH", "1")
-        sys.exit(0)
-    if not rw_ok:
-        need_cell = ""
-        for r in rw:
-            mt = row_min_plugin_tuple(r)
-            if mt is not None:
-                need_cell = ".".join(str(x) for x in mt)
-                break
-        have = plugin_raw.strip() if plugin_raw else ""
-        if not have:
-            have = f"not detected (install via {sys.argv[7]}/bin/pip list)"
-        emit("FWU_REC_PLUGIN_BLOCKED", "1")
-        emit("FWU_REC_NEED_PLUGIN", need_cell)
-        emit("FWU_REC_HAVE_PLUGIN", have)
-        emit("FWU_REC_NO_MATCH", "1")
-        sys.exit(0)
-    rows = rw_ok
-    best_ver = want_ver
-else:
-    if not rows_compatible:
-        emit("FWU_REC_NO_MATCH", "1")
-        sys.exit(0)
-    best_ver = max((r["firmware_version"].strip() for r in rows_compatible), key=parse_version)
-    rows = [r for r in rows_compatible if r["firmware_version"].strip() == best_ver]
-
-full_rows = [r for r in rows if not is_lite_row(r)]
-lite_rows = [r for r in rows if is_lite_row(r)]
-full_rows.sort(key=lambda x: x.get("filepath", ""))
-lite_rows.sort(key=lambda x: x.get("filepath", ""))
-
-emit("FWU_REC_NO_MATCH", "0")
-emit("FWU_REC_VERSION", best_ver)
-emit("FWU_REC_HAS_FULL", "1" if full_rows else "0")
-emit("FWU_REC_HAS_LITE", "1" if lite_rows else "0")
-if full_rows:
-    emit("FWU_REC_FULL_PATH", full_rows[0].get("filepath", ""))
-    emit("FWU_REC_FULL_FILE", full_rows[0].get("filename", ""))
-else:
-    emit("FWU_REC_FULL_PATH", "")
-    emit("FWU_REC_FULL_FILE", "")
-if lite_rows:
-    emit("FWU_REC_LITE_PATH", lite_rows[0].get("filepath", ""))
-    emit("FWU_REC_LITE_FILE", lite_rows[0].get("filename", ""))
-else:
-    emit("FWU_REC_LITE_PATH", "")
-    emit("FWU_REC_LITE_FILE", "")
-PY
-)"
-}
-
-# Normalize user input like "1" -> can1, "CAN2" -> can2
-_fwu_normalize_can_if() {
-    local raw="$1"
-    raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
-    raw="${raw#"${raw%%[![:space:]]*}"}"
-    raw="${raw%"${raw##*[![:space:]]}"}"
-    if [[ -z "$raw" ]]; then
-        printf '%s' "can0"
-        return 0
-    fi
-    if [[ "$raw" =~ ^[0-9]+$ ]]; then
-        printf '%s' "can${raw}"
-        return 0
-    fi
-    printf '%s' "$raw"
-}
-
-# Print chosen firmware version (x.y.z) to stdout only (prompts go to stderr; use with $(...))
-_fwu_menu_pick_firmware_version() {
-    local -a list
-    local _i _n _line
-    list=()
-    while IFS= read -r ver; do
-        [[ -z "$ver" ]] && continue
-        list+=("$ver")
-    done <<<"$FWU_VERSIONS_AVAILABLE"
-    _n=${#list[@]}
-    [[ "$_n" -ge 1 ]] || return 1
-    printf '%s\n' "  Select firmware version:" >&2
-    for ((_i = 0; _i < _n; _i++)); do
-        printf '%s\n' "    $((_i + 1)) - ${list[$_i]}" >&2
+    for i in "${!FW_VER[@]}"; do
+        [[ "${FW_VER[i]}" == "$1" ]] || continue
+        _plugin_satisfies "${FW_MIN[i]}" || continue
+        if [[ "${FW_KIND[i]}" == lite ]]; then
+            [[ -z "$FWU_REC_LITE_PATH" ]] && FWU_REC_LITE_PATH="${FW_PATH[i]}"
+        else
+            [[ -z "$FWU_REC_FULL_PATH" ]] && FWU_REC_FULL_PATH="${FW_PATH[i]}"
+        fi
     done
-    # read from /dev/tty so this works when called as $(...) (stdin is not the terminal)
-    if [[ -r /dev/tty ]]; then
-        read -r -p "  Enter choice [1]: " _line </dev/tty || true
-    else
-        read -r -p "  Enter choice [1]: " _line || true
-    fi
-    _line="${_line:-1}"
-    _line="${_line//[^0-9]/}"
-    [[ -z "$_line" ]] && _line=1
-    if [[ "$_line" -ge 1 && "$_line" -le "$_n" ]]; then
-        printf '%s' "${list[$((_line - 1))]}"
-        return 0
-    fi
-    printf '%s' "${list[0]}"
-    return 0
+    [[ -n "$FWU_REC_FULL_PATH" || -n "$FWU_REC_LITE_PATH" ]]
 }
 
-# Print "full" or "lite" to stdout only (prompts to stderr)
-_fwu_menu_pick_build_type() {
-    local _full _lite _line
-    # Same copy as the firmware recommendation box (Full default; Lite for slow hosts / K1 / Qidi-class)
-    _full="1 - Full (recommended). Full Klipper firmware; best for most Raspberry Pi and host PCs (default)."
-    _lite="2 - Lite. For slower hosts: Pi 2-class SBCs, or host MCUs such as Creality K1 / Qidi, where Full can overload the bus or CPU."
-    printf '%s\n' "  ${_full}" >&2
-    printf '%s\n' "  ${_lite}" >&2
-    printf '%s\n' "  Build type:" >&2
-    if [[ -r /dev/tty ]]; then
-        read -r -p "  Enter choice [1]: " _line </dev/tty || true
-    else
-        read -r -p "  Enter choice [1]: " _line || true
-    fi
-    _line="${_line:-1}"
-    _line="$(printf '%s' "$_line" | tr -d '[:space:]')"
-    case "$_line" in
-        2) printf '%s' lite ;;
-        *) printf '%s' full ;;
-    esac
-    return 0
-}
-
-# Bordered "Thank you" only (no report payload)
-_fwu_print_thanks_box_simple() {
-    local bold="$1" reset="$2" accent="$3" body="$4"
-    local line
-    line="$(printf '%*s' "$_BOX_INNER" '' | tr ' ' '-')"
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    printf '%s|%s%s%s%s|%s\n' "$accent" "$bold" "$(_fwu_center_line 'Thank you')" "$reset" "$accent" "$reset"
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    _fwu_box_row "$accent" "$reset" "${body}  Thank you for updating your Cartographer probe firmware."
-    _fwu_box_row "$accent" "$reset" "${body}  You may send a one-time anonymous usage report to help us estimate how many probes are in use and which firmware, link (USB vs CAN), and build (Full vs Lite) are common."
-    _fwu_box_row "$accent" "$reset" "${body}  No personal information is collected or stored. Data is used only for aggregate statistics and will never be sold."
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-}
-
-# Thank you + optional report explainer + exact fields (uses FWU_REPORT_*; no URL shown)
-# body = accent (body copy); val_hl = bold+white for "what we send" values
-_fwu_print_thanks_box_with_report() {
-    local bold="$1" reset="$2" accent="$3" body="$4" val_hl="$5"
-    local line _id
-    line="$(printf '%*s' "$_BOX_INNER" '' | tr ' ' '-')"
-    _id="$(_fwu_trunc "${FWU_REPORT_IDENTIFIER}" $((_BOX_INNER - 18)))"
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    printf '%s|%s%s%s%s|%s\n' "$accent" "$bold" "$(_fwu_center_line 'Thank you')" "$reset" "$accent" "$reset"
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    _fwu_box_row "$accent" "$reset" "${body}  Thank you for updating your Cartographer probe firmware."
-    _fwu_box_row "$accent" "$reset" "${body}  Optional anonymous usage report - see exactly what is sent below."
-    _fwu_box_row "$accent" "$reset" "${body}  Why this helps: we learn how many probes are in use and which firmware, USB vs CAN, and "
-    _fwu_box_row "$accent" "$reset" "${body}  Full vs Lite are common - to focus support and testing."
-    _fwu_box_row "$accent" "$reset" "${bold}  What we send (one anonymous GET request)${reset}"
-    _fwu_box_row "$accent" "$reset" "${body}    protocol:      ${val_hl}${FWU_REPORT_PROTOCOL}${reset}"
-    _fwu_box_row "$accent" "$reset" "${body}    probe_version: ${val_hl}${FWU_REPORT_PROBE_VERSION}${reset}"
-    _fwu_box_row "$accent" "$reset" "${body}    identifier:    ${val_hl}${_id}${reset}"
-    _fwu_box_row "$accent" "$reset" "${body}    firmware:      ${val_hl}${FWU_REPORT_FIRMWARE}${reset}"
-    _fwu_box_row "$accent" "$reset" "${body}    flavour:       ${val_hl}${FWU_REPORT_FLAVOUR}${reset}"
-    if [[ "${FWU_REPORT_PROTOCOL}" == "CAN" ]]; then
-        if [[ -n "${FWU_REPORT_BAUD:-}" ]]; then
-            _fwu_box_row "$accent" "$reset" "${body}    baudrate:      ${val_hl}${FWU_REPORT_BAUD}${reset}"
-        else
-            _fwu_box_row "$accent" "$reset" "${body}    baudrate:      ${val_hl}(not set; omitted from request)${reset}"
-        fi
-    fi
-    _fwu_box_row "$accent" "$reset" "${bold}  What is not sent${reset}"
-    _fwu_box_row "$accent" "$reset" "${body}  No Klipper config, printer name, location, or account details. Identifier above is an "
-    _fwu_box_row "$accent" "$reset" "${body}  anonymous probe id. Aggregate stats only; never sold."
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-}
-
-# Plain-text report summary for non-TTY (no URL)
-_fwu_print_report_summary_plain() {
-    printf '%s\n' "  What we send (one anonymous request):"
-    printf '%s\n' "    protocol:      ${FWU_REPORT_PROTOCOL}"
-    printf '%s\n' "    probe_version: ${FWU_REPORT_PROBE_VERSION}"
-    printf '%s\n' "    identifier:    ${FWU_REPORT_IDENTIFIER}"
-    printf '%s\n' "    firmware:      ${FWU_REPORT_FIRMWARE}"
-    printf '%s\n' "    flavour:       ${FWU_REPORT_FLAVOUR}"
-    if [[ "${FWU_REPORT_PROTOCOL}" == "CAN" ]]; then
-        if [[ -n "${FWU_REPORT_BAUD:-}" ]]; then
-            printf '%s\n' "    baudrate:      ${FWU_REPORT_BAUD}"
-        else
-            printf '%s\n' "    baudrate:      (not set; omitted from request)"
-        fi
-    fi
-    printf '%s\n' "  What is not sent: no Klipper config, printer name, location, or account details."
-}
-
-# Hex string for flash_can.py -u (strip colons/dashes, 0x)
-_fwu_canbus_uuid_for_flash() {
-    local u="$1"
-    u="${u//:/}"
-    u="${u//-/}"
-    u="${u#0x}"
-    u="${u#0X}"
-    u="$(printf '%s' "$u" | tr '[:upper:]' '[:lower:]')"
-    printf '%s' "$u"
-}
-
-# Katapult source (optional reference; clone if missing)
-ensure_katapult_clone() {
-    if [[ ! -d "${BASEDIR}/katapult" ]]; then
-        echo "Cloning Katapult into ${BASEDIR}/katapult ..."
-        git clone https://github.com/Arksine/katapult.git "${BASEDIR}/katapult"
-    fi
-}
-
-# Flash selected .bin via Klipper flash_can.py (USB: enter bootloader first)
-perform_firmware_flash() {
-    local red reset fw_root fw_bin fw_dir fw_name klipper klippy flash_can
-    red=$(tput setaf 1 2>/dev/null || true)
-    reset=$(tput sgr0 2>/dev/null || true)
-
-    if [[ -z "${FWU_FW_SELECTED_PATH:-}" ]]; then
-        printf '%s\n' "No firmware path selected; skipping flash."
-        return 1
-    fi
-
-    fw_root="${_SCRIPT_DIR}/firmware"
-    fw_bin="${fw_root}/${FWU_FW_SELECTED_PATH}"
-    fw_dir="$(dirname "$fw_bin")"
-    fw_name="$(basename "$fw_bin")"
-
-    klipper="${BASEDIR}/klipper"
-    klippy="${KLIPPY_ENV}/bin/python"
-    if [[ -f "${klipper}/lib/canboot/flash_can.py" ]]; then
-        flash_can="${klipper}/lib/canboot/flash_can.py"
-    elif [[ -f "${klipper}/lib/katapult/flashtool.py" ]]; then
-        flash_can="${klipper}/lib/katapult/flashtool.py"
-    else
-    echo "Error: Could not find flash_can.py or flashtool.py"
-    echo "Checked:"
-    echo "  ${klipper}/lib/canboot/flash_can.py"
-    echo "  ${klipper}/lib/katapult/flashtool.py"
-    exit 1
-fi
-
-    if [[ ! -f "$fw_bin" ]]; then
-        printf '%sERROR: Firmware file not found:%s\n%s\n' "$red" "$reset" "$fw_bin"
-        return 1
-    fi
-    if [[ ! -x "$klippy" ]]; then
-        printf '%sERROR: Klipper Python not found or not executable:%s\n%s\n' "$red" "$reset" "$klippy"
-        return 1
-    fi
-    if [[ ! -f "$flash_can" ]]; then
-        printf '%sERROR: flash_can.py not found:%s\n%s\n' "$red" "$reset" "$flash_can"
-        return 1
-    fi
-
-    ensure_katapult_clone
-
-    if [[ "$FWU_PROTOCOL" == "USB" ]]; then
-        local carto katapult_id _i
-        carto="$(ls /dev/serial/by-id/ 2>/dev/null | grep -i cartographer | head -n 1 || true)"
-        if [[ -z "$carto" ]]; then
-            printf '%sERROR: No Cartographer probe found in /dev/serial/by-id/. Is it plugged in via USB?%s\n' "$red" "$reset"
-            return 1
-        fi
-        if [[ ! -d "${klipper}/scripts" ]]; then
-            printf '%sERROR: Missing Klipper scripts directory:%s\n%s\n' "$red" "$reset" "${klipper}/scripts"
-            return 1
-        fi
-        echo "Entering bootloader via flash_usb (Cartographer: ${carto}) ..."
-        (cd "${klipper}/scripts" && "$klippy" -c "import flash_usb as u; u.enter_bootloader('/dev/serial/by-id/${carto}')") || {
-            printf '%sERROR: enter_bootloader failed.%s\n' "$red" "$reset"
-            return 1
-        }
-        echo "Waiting for Katapult device to appear ..."
-        sleep 3
-        katapult_id=""
-        for ((_i = 1; _i <= 15; _i++)); do
-            katapult_id="$(ls /dev/serial/by-id/ 2>/dev/null | grep -i katapult | head -n 1 || true)"
-            [[ -n "$katapult_id" ]] && break
-            sleep 2
-        done
-        if [[ -z "$katapult_id" ]]; then
-            printf '%sERROR: No Katapult device in /dev/serial/by-id/ after bootloader (waited ~30s).%s\n' "$red" "$reset"
-            return 1
-        fi
-        echo "Flashing ${fw_name} via Katapult (${katapult_id}) ..."
-        (cd "$fw_dir" && "$klippy" "$flash_can" -f "$fw_name" -d "/dev/serial/by-id/${katapult_id}") || {
-            printf '%sERROR: flash_can.py failed.%s\n' "$red" "$reset"
-            return 1
-        }
-    elif [[ "$FWU_PROTOCOL" == "CAN" ]]; then
-        # flash_can.py: with NO -d it uses the CAN bus; -u canbus uuid is required.
-        # With -d it uses USB serial to Katapult (probe on CAN may not expose this).
-        local katapult_id uuid_hex
-        if [[ -n "${CARTO_CANBUS:-}" ]]; then
-            uuid_hex="$(_fwu_canbus_uuid_for_flash "${CARTO_CANBUS}")"
-            if [[ -z "$uuid_hex" ]]; then
-                printf '%sERROR: canbus_uuid from config is empty after normalization.%s\n' "$red" "$reset"
-                return 1
-            fi
-            echo "Flashing ${fw_name} over CAN (interface ${FWU_CAN_INTERFACE}, uuid ${uuid_hex}) ..."
-            echo "  (CAN probes do not need a Katapult device under /dev/serial/by-id/.)"
-            (cd "$fw_dir" && "$klippy" "$flash_can" -f "$fw_name" -i "${FWU_CAN_INTERFACE}" -u "${uuid_hex}") || {
-                printf '%sERROR: flash_can.py failed.%s\n' "$red" "$reset"
-                return 1
-            }
-        else
-            katapult_id="$(ls /dev/serial/by-id/ 2>/dev/null | grep -i katapult | head -n 1 || true)"
-            if [[ -z "$katapult_id" ]]; then
-                printf '%sERROR: No canbus_uuid in Klipper config and no Katapult USB device in /dev/serial/by-id/.%s\n' "$red" "$reset"
-                printf '%s  For a probe on the CAN bus, ensure canbus_uuid is in printer.cfg so we can use flash_can.py -u.%s\n' "$red" "$reset"
-                printf '%s  Or connect a Katapult USB interface and try again.%s\n' "$red" "$reset"
-                return 1
-            fi
-            echo "Flashing ${fw_name} via Katapult USB (${katapult_id}) ..."
-            echo "  (No canbus_uuid in config; using serial -d mode. CAN interface flag may be ignored.)"
-            (cd "$fw_dir" && "$klippy" "$flash_can" -f "$fw_name" -d "/dev/serial/by-id/${katapult_id}") || {
-                printf '%sERROR: flash_can.py failed.%s\n' "$red" "$reset"
-                return 1
-            }
-        fi
-    else
-        printf '%sERROR: Protocol is not USB or CAN; cannot flash automatically.%s\n' "$red" "$reset"
-        return 1
-    fi
-
-    echo "flash_can.py finished."
-    return 0
-}
-
-# Default: Full; explain Lite for low-power hosts / Creality K1 / Qidi / Pi 2
-prompt_full_or_lite() {
-    local accent reset _kind
-    accent=$(tput setaf 6 2>/dev/null || true)
-    reset=$(tput sgr0 2>/dev/null || true)
-
-    FWU_FW_SELECTED_KIND=""
-    FWU_FW_SELECTED_PATH=""
-    FWU_FW_SELECTED_FILE=""
-    if [[ "$FWU_REC_NO_MATCH" == 1 ]]; then
-        return 1
-    fi
-    if [[ "$FWU_REC_HAS_FULL" == 1 && "$FWU_REC_HAS_LITE" == 1 ]]; then
-        printf '%s\n' "${accent}  Choose build: type the number for your option.${reset}"
-        echo ""
-        _kind="$(_fwu_menu_pick_build_type)"
-        case "$_kind" in
-            lite)
-                FWU_FW_SELECTED_KIND="lite"
-                FWU_FW_SELECTED_PATH="${FWU_REC_LITE_PATH}"
-                FWU_FW_SELECTED_FILE="${FWU_REC_LITE_FILE}"
-                ;;
-            *)
-                FWU_FW_SELECTED_KIND="full"
-                FWU_FW_SELECTED_PATH="${FWU_REC_FULL_PATH}"
-                FWU_FW_SELECTED_FILE="${FWU_REC_FULL_FILE}"
-                ;;
-        esac
-    elif [[ "$FWU_REC_HAS_FULL" == 1 ]]; then
-        FWU_FW_SELECTED_KIND="full"
-        FWU_FW_SELECTED_PATH="${FWU_REC_FULL_PATH}"
-        FWU_FW_SELECTED_FILE="${FWU_REC_FULL_FILE}"
-    elif [[ "$FWU_REC_HAS_LITE" == 1 ]]; then
-        FWU_FW_SELECTED_KIND="lite"
-        FWU_FW_SELECTED_PATH="${FWU_REC_LITE_PATH}"
-        FWU_FW_SELECTED_FILE="${FWU_REC_LITE_FILE}"
-    else
-        return 1
-    fi
-    return 0
-}
-
-show_firmware_recommendation() {
-    local bold reset accent body white val_hl red
-    if [[ -t 1 ]]; then
-        bold=$(tput bold 2>/dev/null || true)
-        reset=$(tput sgr0 2>/dev/null || true)
-        accent=$(tput setaf 6 2>/dev/null || true)
-        body="${accent}"
-        white=$(tput setaf 7 2>/dev/null || true)
-        val_hl="${bold}${white}"
-        red=$(tput setaf 1 2>/dev/null || true)
-    else
-        bold="" reset="" accent="" body="" white="" val_hl="" red=""
-    fi
-
-    local line _ver_in _can_in _avail_line _v
-    line="$(printf '%*s' "$_BOX_INNER" '' | tr ' ' '-')"
-
-    FWU_FW_VERSION_CHOSEN=""
-    FWU_CAN_INTERFACE="can0"
-
-    clear 2>/dev/null || true
-
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    printf '%s|%s%s%s%s|%s\n' "$accent" "$bold" "$(_fwu_center_line 'Firmware recommendation')" "$reset" "$accent" "$reset"
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-
-    if [[ "$DETECTED_PROBE" != v3 && "$DETECTED_PROBE" != v4 ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  Probe type is unknown; cannot pick a firmware file yet.')" "$reset"
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-        printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-        echo ""
-        return 0
-    fi
-
-    if [[ "$FWU_PROTOCOL" == "unknown" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  No canbus_uuid or serial found in config; protocol unknown.')" "$reset"
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-        printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-        echo ""
-        return 0
-    fi
-
-    if [[ "$FWU_PROTOCOL" == "CAN" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Protocol: CAN  (${FWU_CAN_SPEED} baud)")" "$reset"
-        if [[ "$FWU_CAN_SPEED_ASSUMED" == yes ]]; then
-            printf '%s|%s%s%s%s|%s\n' "$accent" "$accent" "$(printf '%-*s' "$_BOX_INNER" '  (Moonraker did not report CANBUS_FREQUENCY; using 1000000.)')" "$reset" "$accent" "$reset"
-        fi
-    else
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  Protocol: USB')" "$reset"
-    fi
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Probe: ${DETECTED_PROBE}")" "$reset"
-    if [[ -t 1 ]]; then
-        if [[ -n "${CURRENTFW:-}" ]]; then
-            _fwu_box_row "$accent" "$reset" "  Current firmware (running): ${red}${CURRENTFW}${reset}"
-        else
-            _fwu_box_row "$accent" "$reset" "  Current firmware (running): not reported"
-        fi
-    else
-        if [[ -n "${CURRENTFW:-}" ]]; then
-            printf '%s\n' "  Current firmware (running): ${CURRENTFW}"
-        else
-            printf '%s\n' "  Current firmware (running): not reported"
-        fi
-    fi
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-
-    detect_cartographer_plugin_version
-    if [[ -n "$FWU_PLUGIN_TRIPLET_DISP" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Klipper cartographer3d-plugin: ${FWU_PLUGIN_TRIPLET_DISP} (${FWU_PLUGIN_VERSION_RAW})")" "$reset"
-    elif [[ -n "${FWU_PLUGIN_VERSION_RAW:-}" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Klipper cartographer3d-plugin: ${FWU_PLUGIN_VERSION_RAW} (could not parse X.Y.Z)")" "$reset"
-    elif [[ -x "${KLIPPY_ENV}/bin/pip" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Klipper cartographer3d-plugin: not listed in $KLIPPY_ENV (upgrade from your plugin source).")" "$reset"
-    else
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Klipper cartographer3d-plugin: ${KLIPPY_ENV}/bin/pip not found; detection skipped.")" "$reset"
-    fi
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-
-    if ! enumerate_firmware_versions; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  No matching firmware rows in firmware_list.csv for this probe and link.')" "$reset"
-        printf '%s|%s%s%s%s|%s\n' "$accent" "$accent" "$(printf '%-*s' "$_BOX_INNER" '  Check firmware_list.csv next to this script.')" "$reset" "$accent" "$reset"
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-        printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-        echo ""
-        return 0
-    fi
-
-    _avail_line=""
-    while IFS= read -r _v; do
-        [[ -z "$_v" ]] && continue
-        [[ -n "$_avail_line" ]] && _avail_line+=", "
-        _avail_line+="$_v"
-    done <<<"$FWU_VERSIONS_AVAILABLE"
-    _avail_line="$(_fwu_trunc "${_avail_line}" $((_BOX_INNER - 22)))"
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Available versions: ${_avail_line}")" "$reset"
-    printf '%s|%s%s%s%s|%s\n' "$accent" "$accent" "$(printf '%-*s' "$_BOX_INNER" '  (newest listed first; you can choose below)')" "$reset" "$accent" "$reset"
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    echo ""
-
-    if [[ "$FWU_PROTOCOL" == "CAN" ]]; then
-        printf '%s\n' "${accent}  Linux CAN network (for flashing tools that use ip link / socketcan).${reset}"
-        printf '%s\n' "  Default is can0; use can1 or can2 if your adapter shows up that way."
-        read -r -p "  CAN interface [can0]: " _can_in || true
-        FWU_CAN_INTERFACE="$(_fwu_normalize_can_if "${_can_in:-}")"
-        printf '%s\n' "  Using CAN interface: ${FWU_CAN_INTERFACE}"
-        echo ""
-    fi
-
-    printf '%s\n' "${accent}  Choose firmware version: type the number for your option.${reset}"
-    echo ""
-    _ver_in="$(_fwu_menu_pick_firmware_version)" || _ver_in=""
-    _ver_in="${_ver_in:-$FWU_VER_LATEST}"
-    _ver_in="${_ver_in#"${_ver_in%%[![:space:]]*}"}"
-    _ver_in="${_ver_in%"${_ver_in##*[![:space:]]}"}"
-    if [[ -z "$_ver_in" ]]; then
-        _ver_in="$FWU_VER_LATEST"
-    fi
-    if ! printf '%s\n' "$FWU_VERSIONS_AVAILABLE" | grep -Fxq "$_ver_in"; then
-        printf '%s\n' "  Version \"${_ver_in}\" not in list; using latest (${FWU_VER_LATEST})."
-        _ver_in="$FWU_VER_LATEST"
-    fi
-    FWU_FW_VERSION_CHOSEN="$_ver_in"
-
-    fwu_maybe_upgrade_plugin_for_chosen_firmware
-
-    lookup_firmware_recommendation "$FWU_FW_VERSION_CHOSEN"
-
-    if [[ "$FWU_REC_NO_MATCH" == 1 ]]; then
-        echo ""
-        if [[ "${FWU_REC_PLUGIN_BLOCKED:-0}" == 1 ]]; then
-            printf '%s\n' "  Firmware ${FWU_FW_VERSION_CHOSEN} still needs cartographer3d-plugin ${FWU_REC_NEED_PLUGIN:-?} or newer (see min_plugin_version in firmware_list.csv)."
-            printf '%s\n' "  Your Klipper env reports: ${FWU_REC_HAVE_PLUGIN:-unknown}"
-            printf '%s\n' "  Try: ${KLIPPY_ENV}/bin/pip install --upgrade cartographer3d-plugin"
-            printf '%s\n' "  Check: ${KLIPPY_ENV}/bin/pip list | grep cartographer3d-plugin"
-        else
-            printf '%s\n' "  No firmware row for version ${FWU_FW_VERSION_CHOSEN}; check firmware_list.csv."
-        fi
-        echo ""
-        return 0
-    fi
-
-    clear 2>/dev/null || true
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    printf '%s|%s%s%s%s|%s\n' "$accent" "$bold" "$(_fwu_center_line 'Firmware recommendation')" "$reset" "$accent" "$reset"
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-
-    if [[ "$FWU_PROTOCOL" == "CAN" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Protocol: CAN @ ${FWU_CAN_SPEED} baud, interface: ${FWU_CAN_INTERFACE}")" "$reset"
-    else
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  Protocol: USB')" "$reset"
-    fi
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Probe: ${DETECTED_PROBE}   Firmware version: ${FWU_REC_VERSION}")" "$reset"
-    if [[ -t 1 ]]; then
-        if [[ -n "${CURRENTFW:-}" ]]; then
-            _fwu_box_row "$accent" "$reset" "  Current firmware (running): ${red}${CURRENTFW}${reset}"
-        else
-            _fwu_box_row "$accent" "$reset" "  Current firmware (running): not reported"
-        fi
-    else
-        if [[ -n "${CURRENTFW:-}" ]]; then
-            printf '%s\n' "  Current firmware (running): ${CURRENTFW}"
-        else
-            printf '%s\n' "  Current firmware (running): not reported"
-        fi
-    fi
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-
-    if [[ "$FWU_REC_HAS_FULL" == 1 ]]; then
-        _fwu_box_row "$accent" "$reset" "${body}  Full build (default):"
-        _fwu_box_row "$accent" "$reset" "${body}    ${val_hl}$(_fwu_trunc "${FWU_REC_FULL_FILE}" $((_BOX_INNER - 4)))${reset}"
-    fi
-    if [[ "$FWU_REC_HAS_LITE" == 1 ]]; then
-        _fwu_box_row "$accent" "$reset" "${body}  Lite build:"
-        _fwu_box_row "$accent" "$reset" "${body}    ${val_hl}$(_fwu_trunc "${FWU_REC_LITE_FILE}" $((_BOX_INNER - 4)))${reset}"
-    fi
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  Lite is for slower hosts: Raspberry Pi 2 class SBCs, or host MCUs')" "$reset"
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  such as Creality K1 / Qidi, where Full can overload the bus or CPU.')" "$reset"
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    echo ""
-
-    if [[ "$FWU_REC_HAS_FULL" == 1 && "$FWU_REC_HAS_LITE" == 1 ]]; then
-        prompt_full_or_lite || true
-    elif [[ "$FWU_REC_HAS_FULL" == 1 ]]; then
-        FWU_FW_SELECTED_KIND="full"
-        FWU_FW_SELECTED_PATH="${FWU_REC_FULL_PATH}"
-        FWU_FW_SELECTED_FILE="${FWU_REC_FULL_FILE}"
-        printf '%s\n' "  (Only a Full build exists for this probe, link, and version.)"
-    elif [[ "$FWU_REC_HAS_LITE" == 1 ]]; then
-        FWU_FW_SELECTED_KIND="lite"
-        FWU_FW_SELECTED_PATH="${FWU_REC_LITE_PATH}"
-        FWU_FW_SELECTED_FILE="${FWU_REC_LITE_FILE}"
-        printf '%s\n' "  (Only a Lite-class build is listed for this combo.)"
-    fi
-
-    if [[ -n "${FWU_FW_SELECTED_FILE:-}" ]]; then
-        echo ""
-        printf '%s\n' "  Selected: ${FWU_FW_SELECTED_KIND}  ->  ${FWU_FW_SELECTED_FILE}"
-        printf '%s\n' "  Relative path under firmware/: ${FWU_FW_SELECTED_PATH}"
-        if [[ "$FWU_PROTOCOL" == "CAN" ]]; then
-            printf '%s\n' "  CAN interface for flashing: ${FWU_CAN_INTERFACE}"
-        fi
-    fi
-    echo ""
-}
-
-# After firmware recommendation: recap selections before flash_can (only when a file was chosen).
-show_flash_selection_summary() {
-    local bold reset accent line _pv _build _fv _from _to red
-    case "${DETECTED_PROBE:-unknown}" in
-        v3) _pv="V3" ;;
-        v4) _pv="V4" ;;
-        *) _pv="Unknown" ;;
-    esac
-    case "${FWU_FW_SELECTED_KIND:-}" in
-        full) _build="Full" ;;
-        lite) _build="Lite" ;;
-        *) _build="${FWU_FW_SELECTED_KIND:-}" ;;
-    esac
-    _fv="${FWU_FW_VERSION_CHOSEN:-${FWU_REC_VERSION:-}}"
-    [[ -z "$_fv" ]] && _fv="unknown"
-    _from="${CURRENTFW:-unknown}"
-    _to="${_fv}"
-
-    if [[ -t 1 ]]; then
-        bold=$(tput bold 2>/dev/null || true)
-        reset=$(tput sgr0 2>/dev/null || true)
-        accent=$(tput setaf 6 2>/dev/null || true)
-        red=$(tput setaf 1 2>/dev/null || true)
-        line="$(printf '%*s' "$_BOX_INNER" '' | tr ' ' '-')"
-        clear 2>/dev/null || true
-        printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-        printf '%s|%s%s%s%s|%s\n' "$accent" "$bold" "$(_fwu_center_line 'Your selections')" "$reset" "$accent" "$reset"
-        printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-        _fwu_box_row "$accent" "$reset" "  ${accent}Flashing from ${red}${_from}${reset}${accent} to ${red}${_to}${reset}"
-        _fwu_box_row "$accent" "$reset" ""
-        _fwu_box_row "$accent" "$reset" "  Probe version:      ${_pv}"
-        _fwu_box_row "$accent" "$reset" "  Firmware version:   ${_fv}"
-        if [[ "${FWU_PROTOCOL:-}" == "CAN" ]]; then
-            _fwu_box_row "$accent" "$reset" "  Protocol:           CAN @ ${FWU_CAN_SPEED:-?} baud"
-            if [[ "${FWU_CAN_SPEED_ASSUMED:-}" == "yes" ]]; then
-                _fwu_box_row "$accent" "$reset" "  Baud rate assumed (Moonraker did not report CANBUS_FREQUENCY; using 1000000.)"
-            fi
-        else
-            _fwu_box_row "$accent" "$reset" "  Protocol:           USB"
-        fi
-        _fwu_box_row "$accent" "$reset" "  Build:              ${_build}"
-        _fwu_box_row "$accent" "$reset" ""
-        _fwu_box_row "$accent" "$reset" "${bold}  Recovery${reset}"
-        _fwu_box_row "$accent" "$reset" "  If the wrong firmware image is flashed, recovery is almost always possible by"
-        _fwu_box_row "$accent" "$reset" "  entering DFU mode and reflashing the correct file. Entering DFU can be awkward on"
-        _fwu_box_row "$accent" "$reset" "  some boards and may take several attempts; you will need a USB cable between this"
-        _fwu_box_row "$accent" "$reset" "  host and the probe."
-        printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-        echo ""
-    else
-        printf '%s\n' "  Your selections:"
-        printf '%s\n' "  Flashing from ${_from} to ${_to}"
-        printf '%s\n' ""
-        printf '%s\n' "    Probe version:      ${_pv}"
-        printf '%s\n' "    Firmware version:   ${_fv}"
-        if [[ "${FWU_PROTOCOL:-}" == "CAN" ]]; then
-            printf '%s\n' "    Protocol:           CAN @ ${FWU_CAN_SPEED:-?} baud"
-            if [[ "${FWU_CAN_SPEED_ASSUMED:-}" == "yes" ]]; then
-                printf '%s\n' "    Baud rate assumed (Moonraker did not report CANBUS_FREQUENCY; using 1000000.)"
-            fi
-        else
-            printf '%s\n' "    Protocol:           USB"
-        fi
-        printf '%s\n' "    Build:              ${_build}"
-        printf '%s\n' ""
-        printf '%s\n' "  Recovery: If the wrong firmware is flashed, recovery is almost always possible in DFU"
-        printf '%s\n' "  mode with the correct file. Entering DFU can be awkward on some boards and may take"
-        printf '%s\n' "  several attempts; you need a USB cable between this host and the probe."
-        echo ""
-    fi
-}
+# ----------------------------------------------------------------------------------------
+# Screens
+# ----------------------------------------------------------------------------------------
 
 show_welcome() {
-    local bold reset accent
-    if [[ -t 1 ]]; then
-        bold=$(tput bold 2>/dev/null || true)
-        reset=$(tput sgr0 2>/dev/null || true)
-        accent=$(tput setaf 6 2>/dev/null || true)
-    else
-        bold="" reset="" accent=""
-    fi
-
-    local line
-    # ASCII box only - UTF-8 line-drawing chars break on C/POSIX locale or serial consoles
-    line="$(printf '%*s' "$_BOX_INNER" '' | tr ' ' '-')"
-
-    clear 2>/dev/null || true
-
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    printf '%s|%s%s%s%s|%s\n' "$accent" "$bold" "$(_fwu_center_line 'Welcome to the Cartographer3D Update Script')" "$reset" "$accent" "$reset"
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  This process updates firmware on your Cartographer probe.')" "$reset"
-    printf '%s|%s%s%s%s|%s\n' "$accent" "$accent" "$(printf '%-*s' "$_BOX_INNER" '  Please read each screen fully and follow the instructions.')" "$reset" "$accent" "$reset"
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
+    _clear
+    box_open 'Welcome to the Cartographer3D Update Script'
+    box_row
+    box_row '  This process updates firmware on your Cartographer probe.'
+    box_row '  Please read each screen fully and follow the instructions.'
+    box_row
+    box_rule
     echo ""
+}
+
+_box_current_fw_row() {
+    if [[ -n "$CURRENTFW" ]]; then
+        box_row "  Current firmware (running): ${C_RED}${CURRENTFW}${C_BODY}"
+    else
+        box_row "  Current firmware (running): not reported"
+    fi
 }
 
 show_probe_detection() {
-    local bold reset accent
-    if [[ -t 1 ]]; then
-        bold=$(tput bold 2>/dev/null || true)
-        reset=$(tput sgr0 2>/dev/null || true)
-        accent=$(tput setaf 6 2>/dev/null || true)
+    local n=${#FWU_MCU_SECTION_FILES[@]}
+    _clear
+    box_open 'Detecting your probe'
+    box_row
+
+    if [[ -n "$FWU_KLIPPY_LOG_PATH" ]]; then
+        box_row '  Klippy log: found'
+        box_row "  $(_trunc "$FWU_KLIPPY_LOG_PATH" $((_BOX_INNER - 2)))"
     else
-        bold="" reset="" accent=""
+        box_row '  Klippy log: not found'
+        box_row '  (searched under $BASEDIR, printer_data/logs, ...)'
     fi
+    box_row
 
-    local line msg1 msg2 msg3
-    line="$(printf '%*s' "$_BOX_INNER" '' | tr ' ' '-')"
-
-    clear 2>/dev/null || true
-
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    printf '%s|%s%s%s%s|%s\n' "$accent" "$bold" "$(_fwu_center_line 'Detecting your probe')" "$reset" "$accent" "$reset"
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-
-    [[ -z "${FWU_KLIPPY_LOG_FOUND:-}" ]] && FWU_KLIPPY_LOG_FOUND="no"
-    [[ -z "${FWU_MCU_SECTION_FOUND:-}" ]] && FWU_MCU_SECTION_FOUND="no"
-
-    if [[ "$FWU_KLIPPY_LOG_FOUND" == yes ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  Klippy log: found')" "$reset"
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  $(_fwu_trunc "${FWU_KLIPPY_LOG_PATH:-}" $((_BOX_INNER - 2)))")" "$reset"
+    if ((n > 0)); then
+        box_row '  [mcu cartographer] / [mcu scanner]: found'
+        box_row "  $(_trunc "${FWU_MCU_SECTION_FILES[0]}" $((_BOX_INNER - 2)))"
+        if ((n > 1)); then box_row "  (+ $((n - 1)) more file(s))"; fi
     else
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  Klippy log: not found')" "$reset"
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  (searched under $BASEDIR, printer_data/logs, ...)')" "$reset"
+        box_row '  [mcu cartographer] / [mcu scanner]: not found'
+        box_row '  (in scanned klippy.log + config files)'
     fi
+    box_row
 
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
+    if [[ -n "$CARTO_CANBUS" ]]; then
+        box_row "  Parsed canbus_uuid: $(_trunc "$CARTO_CANBUS" $((_BOX_INNER - 22)))"
+    fi
+    if [[ -n "$CARTO_SERIAL" && -z "$FWU_USB_SCAN" ]]; then
+        box_row "  Parsed serial: $(_trunc "$CARTO_SERIAL" $((_BOX_INNER - 18)))"
+    fi
+    if [[ -n "$CARTO_CANBUS" || (-n "$CARTO_SERIAL" && -z "$FWU_USB_SCAN") ]]; then box_row; fi
 
-    if [[ "$FWU_MCU_SECTION_FOUND" == yes ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  [mcu cartographer] / [mcu scanner]: found')" "$reset"
-        local _mf _nmore
-        _mf="$(printf '%s\n' "${FWU_MCU_SECTION_FILES:-}" | head -1)"
-        _nmore="$(printf '%s\n' "${FWU_MCU_SECTION_FILES:-}" | sed '/^$/d' | wc -l | tr -d ' ')"
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  $(_fwu_trunc "$_mf" $((_BOX_INNER - 2)))")" "$reset"
-        if [[ "${_nmore:-0}" -gt 1 ]]; then
-            printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  (+ $((_nmore - 1)) more file(s))")" "$reset"
+    if [[ -z "$CARTO_CANBUS" && (-n "$FWU_USB_SCAN" || -z "$CARTO_SERIAL") ]]; then
+        box_row '  Nothing in the log or config, so checked USB instead:'
+        case "$FWU_USB_SCAN" in
+            by_id)
+                box_row '  /dev/serial/by-id: Cartographer found'
+                box_row "  $(_trunc "${CARTO_SERIAL##*/}" $((_BOX_INNER - 2)))"
+                ;;
+            katapult)
+                box_row '  /dev/serial/by-id: probe in the Katapult bootloader'
+                box_row "  $(_trunc "${CARTO_SERIAL##*/}" $((_BOX_INNER - 2)))"
+                ;;
+            *) box_row '  /dev/serial/by-id: no Cartographer or Katapult device' ;;
+        esac
+        if [[ -n "$FWU_DFU_DEVICE" ]]; then
+            box_row "${C_RED}  lsusb: a device in DFU mode is connected (0483:df11)${C_BODY}"
+        else
+            box_row '  lsusb: no device in DFU mode'
         fi
-    else
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  [mcu cartographer] / [mcu scanner]: not found')" "$reset"
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  (in scanned klippy.log + config files)')" "$reset"
+        box_row
     fi
 
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-
-    if [[ -n "${CARTO_CANBUS:-}" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Parsed canbus_uuid: $(_fwu_trunc "${CARTO_CANBUS}" $((_BOX_INNER - 22)))")" "$reset"
-    fi
-    if [[ -n "${CARTO_SERIAL:-}" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Parsed serial: $(_fwu_trunc "${CARTO_SERIAL}" $((_BOX_INNER - 18)))")" "$reset"
-    fi
-    if [[ -n "${CARTO_CANBUS:-}" || -n "${CARTO_SERIAL:-}" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
+    if [[ -n "$CARTO_CANBUS" && -n "$FWU_CANBUS_FREQUENCY" ]]; then
+        box_row "  CAN bus frequency (from Moonraker): ${FWU_CANBUS_FREQUENCY} Hz"
+        box_row
     fi
 
-    if [[ -n "${CARTO_CANBUS:-}" && -n "${FWU_CANBUS_FREQUENCY:-}" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  CAN bus frequency (from Moonraker): ${FWU_CANBUS_FREQUENCY} Hz")" "$reset"
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-    fi
-
-    if [[ "${FWU_PROTOCOL:-}" == "CAN" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "  Link for firmware lookup: CAN @ ${FWU_CAN_SPEED:-?} baud")" "$reset"
-        if [[ "${FWU_CAN_SPEED_ASSUMED:-}" == yes ]]; then
-            printf '%s|%s%s%s%s|%s\n' "$accent" "$accent" "$(printf '%-*s' "$_BOX_INNER" '  (Moonraker did not report CANBUS_FREQUENCY; using 1000000.)')" "$reset" "$accent" "$reset"
+    if [[ "$FWU_PROTOCOL" == CAN ]]; then
+        box_row "  Link for firmware lookup: CAN @ ${FWU_CAN_SPEED:-?} baud"
+        if [[ "$FWU_CAN_SPEED_ASSUMED" == yes ]]; then
+            box_row '  (Moonraker did not report CANBUS_FREQUENCY; using 1000000.)'
         fi
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-    elif [[ "${FWU_PROTOCOL:-}" == "USB" ]]; then
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '  Link for firmware lookup: USB')" "$reset"
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
+        box_row
+    elif [[ "$FWU_PROTOCOL" == USB ]]; then
+        box_row '  Link for firmware lookup: USB'
+        box_row
     fi
 
     case "$DETECTED_PROBE" in
         v4)
-            msg1="  V4 detected."
-            case "${FWU_V4_VIA:-}" in
-                moonraker)
-                    msg2="  Moonraker reports stm32g431 (typical for V4 on CAN)."
-                    ;;
-                api_uuid)
-                    msg2=""
-                    ;;
-                api_usb|api)
-                    msg2="  Cartographer3D API confirmed this USB device."
-                    ;;
-                *)
-                    msg2="  Cartographer3D API confirmed registration."
-                    ;;
+            box_row '  V4 detected.'
+            case "$FWU_V4_VIA" in
+                moonraker) box_row '  Moonraker reports stm32g431 (typical for V4 on CAN).' ;;
+                api_usb) box_row '  Cartographer3D API confirmed this USB device.' ;;
+                usb_name) box_row '  The USB device name reports an STM32G4 (V4).' ;;
+                api_uuid) ;;
+                *) box_row '  Cartographer3D API confirmed registration.' ;;
             esac
-            msg3=""
             ;;
         v3)
-            msg1="  V3 detected."
-            msg2="  Moonraker reports MCU stm32f042x6 for [mcu cartographer]."
-            msg3=""
+            box_row '  V3 detected.'
+            if [[ "$FWU_V4_VIA" == usb_name ]]; then
+                box_row '  The USB device name reports MCU stm32f042x6.'
+            else
+                box_row '  Moonraker reports MCU stm32f042x6 for [mcu cartographer].'
+            fi
             ;;
         *)
-            msg1="  Could not determine probe type automatically."
-            msg2="  Check that klippy.log lists [mcu cartographer] or [mcu"
-            msg3="  scanner], and Moonraker is reachable for USB probes."
+            box_row '  Could not determine probe type automatically.'
+            box_row '  Check that klippy.log lists [mcu cartographer] or [mcu'
+            box_row '  scanner], and Moonraker is reachable for USB probes.'
+            if [[ -n "$FWU_DFU_DEVICE" ]]; then
+                box_row
+                box_text "A device in DFU mode is connected. If that is your probe, it cannot take a normal update, but it can be recovered: the next step offers to flash a combined Katapult + Cartographer image with dfu-util."
+            fi
             ;;
     esac
-
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" "$msg1")" "$reset"
-    if [[ -n "${msg2:-}" ]]; then
-        printf '%s|%s%s%s%s|%s\n' "$accent" "$accent" "$(printf '%-*s' "$_BOX_INNER" "$msg2")" "$reset" "$accent" "$reset"
-    fi
-    if [[ -n "$msg3" ]]; then
-        printf '%s|%s%s%s%s|%s\n' "$accent" "$accent" "$(printf '%-*s' "$_BOX_INNER" "$msg3")" "$reset" "$accent" "$reset"
-    else
-        printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-    fi
-    printf '%s|%s|%s\n' "$accent" "$(printf '%-*s' "$_BOX_INNER" '')" "$reset"
-    printf '%s+%s+%s\n' "$accent" "$line" "$reset"
+    box_row
+    box_rule
     echo ""
 }
 
-# Sets FWU_REPORT_* for preview and upload (returns 0 if a report can be sent)
-_fwu_compute_report_fields() {
-    FWU_REPORT_PROTOCOL="${FWU_PROTOCOL:-}"
-    FWU_REPORT_IDENTIFIER=""
-    FWU_REPORT_FIRMWARE=""
-    FWU_REPORT_FLAVOUR=""
-    FWU_REPORT_BAUD=""
-    FWU_REPORT_PROBE_VERSION="${DETECTED_PROBE:-unknown}"
-    case "$FWU_REPORT_PROBE_VERSION" in
-        v3 | v4) ;;
-        *) FWU_REPORT_PROBE_VERSION="unknown" ;;
-    esac
+# Let the user pick version + build for DETECTED_PROBE / FWU_PROTOCOL / FWU_CAN_SPEED.
+# On success FWU_FW_SELECTED_PATH is set; it stays empty when nothing suitable exists.
+choose_firmware() {
+    local i n avail="" file
+    FWU_FW_VERSION_CHOSEN=""
+    FWU_FW_SELECTED_KIND=""
+    FWU_FW_SELECTED_PATH=""
+    FWU_CAN_INTERFACE="can0"
 
-    if [[ "$FWU_REPORT_PROTOCOL" != "USB" && "$FWU_REPORT_PROTOCOL" != "CAN" ]]; then
-        return 1
+    _clear
+    box_open 'Firmware recommendation'
+    box_row
+
+    if [[ "$DETECTED_PROBE" != v3 && "$DETECTED_PROBE" != v4 ]]; then
+        box_row '  Probe type is unknown; cannot pick a firmware file yet.'
+        box_row
+        box_rule
+        echo ""
+        return 0
     fi
-
-    if [[ "$FWU_REPORT_PROTOCOL" == "CAN" ]]; then
-        FWU_REPORT_IDENTIFIER="$(_fwu_canbus_uuid_for_flash "${CARTO_CANBUS:-}")"
-    else
-        FWU_REPORT_IDENTIFIER="$(device_name_from_serial_path "${CARTO_SERIAL:-}")"
-    fi
-    [[ -n "$FWU_REPORT_IDENTIFIER" ]] || return 1
-
-    FWU_REPORT_FIRMWARE="${FWU_FW_VERSION_CHOSEN:-${FWU_REC_VERSION:-}}"
-    [[ -n "$FWU_REPORT_FIRMWARE" ]] || FWU_REPORT_FIRMWARE="unknown"
-
-    case "${FWU_FW_SELECTED_KIND:-full}" in
-        lite) FWU_REPORT_FLAVOUR="Lite" ;;
-        full | *) FWU_REPORT_FLAVOUR="Full" ;;
-    esac
-
-    if [[ "$FWU_REPORT_PROTOCOL" == "CAN" ]]; then
-        FWU_REPORT_BAUD="${FWU_CAN_SPEED:-${FWU_CANBUS_FREQUENCY:-}}"
-    fi
-    return 0
-}
-
-# Upload using FWU_REPORT_* (caller must run _fwu_compute_report_fields first)
-_fwu_send_usage_report_without_recompute() {
-    local -a _curl_args
-    _curl_args=(
-        -sS -f -G "${_FWU_REPORT_BASE}"
-        --data-urlencode "protocol=${FWU_REPORT_PROTOCOL}"
-        --data-urlencode "identifier=${FWU_REPORT_IDENTIFIER}"
-        --data-urlencode "firmware=${FWU_REPORT_FIRMWARE}"
-        --data-urlencode "flavour=${FWU_REPORT_FLAVOUR}"
-        --data-urlencode "probe_version=${FWU_REPORT_PROBE_VERSION}"
-    )
-    if [[ "$FWU_REPORT_PROTOCOL" == "CAN" && -n "$FWU_REPORT_BAUD" ]]; then
-        _curl_args+=(--data-urlencode "baudrate=${FWU_REPORT_BAUD}")
-    fi
-
-    if ! curl "${_curl_args[@]}" -o /dev/null; then
-        printf '%s\n' "  Anonymous report could not be sent (network or server error)." >&2
-        return 1
-    fi
-    printf '%s\n' "  Anonymous usage report sent, THANK YOU!"
-    return 0
-}
-
-# Standalone: compute fields then upload
-_fwu_send_usage_report() {
-    if ! _fwu_compute_report_fields; then
-        printf '%s\n' "  (Cannot send report: missing USB/CAN link or identifier.)" >&2
-        return 1
-    fi
-    _fwu_send_usage_report_without_recompute
-}
-
-# After firmware update: thanks + optional anonymous stats (no PII)
-show_thanks_and_optional_stats() {
-    local bold reset accent body white val_hl _choice _line
-    if [[ -t 1 ]]; then
-        bold=$(tput bold 2>/dev/null || true)
-        reset=$(tput sgr0 2>/dev/null || true)
-        accent=$(tput setaf 6 2>/dev/null || true)
-        body="${accent}"
-        white=$(tput setaf 7 2>/dev/null || true)
-        val_hl="${bold}${white}"
-    else
-        bold="" reset="" accent="" body="" white="" val_hl=""
-    fi
-
-    clear 2>/dev/null || true
-
-    if ! _fwu_compute_report_fields; then
-        if [[ -t 1 ]]; then
-            _fwu_print_thanks_box_simple "$bold" "$reset" "$accent" "$body"
-            echo ""
-            printf '%s%s%s\n' "$body" "  No anonymous report is available (need USB or CAN with serial / canbus_uuid from config)." "$reset"
-        else
-            printf '%s\n' "  Thank you for updating your Cartographer probe firmware."
-            printf '%s\n' "  No anonymous report is available (need USB or CAN with serial / canbus_uuid from config)."
-        fi
+    if [[ "$FWU_PROTOCOL" != CAN && "$FWU_PROTOCOL" != USB ]]; then
+        box_row '  No canbus_uuid or serial found in config; protocol unknown.'
+        box_row
+        box_rule
         echo ""
         return 0
     fi
 
-    if [[ -t 1 ]]; then
-        while true; do
-            clear 2>/dev/null || true
-            _fwu_print_thanks_box_with_report "$bold" "$reset" "$accent" "$body" "$val_hl"
-            echo ""
-            printf '%s\n' "  Send anonymous report:"
-            printf '%s\n' "    1 - Send the report above"
-            printf '%s\n' "    2 - Do not send"
-            if [[ -r /dev/tty ]]; then
-                read -r -p "  Enter 1 or 2: " _line </dev/tty || true
-            else
-                read -r -p "  Enter 1 or 2: " _line || true
-            fi
-            _line="$(printf '%s' "$_line" | tr -d '[:space:]')"
-            [[ -z "$_line" ]] && continue
-            case "$_line" in
-                1) _choice=yes; break ;;
-                2) _choice=no; break ;;
-                *) continue ;;
-            esac
-        done
+    if [[ "$FWU_PROTOCOL" == CAN ]]; then
+        box_row "  Protocol: CAN  (${FWU_CAN_SPEED} baud)"
+        if [[ "$FWU_CAN_SPEED_ASSUMED" == yes ]]; then
+            box_row '  (Moonraker did not report CANBUS_FREQUENCY; using 1000000.)'
+        fi
     else
-        printf '%s\n' "  Thank you for updating your Cartographer probe firmware."
-        _fwu_print_report_summary_plain
-        printf '%s\n' "  Send anonymous report:"
-        printf '%s\n' "    1 - Send the report above"
-        printf '%s\n' "    2 - Do not send"
-        read -r -p "  Enter 1 or 2: " _line || true
-        _line="$(printf '%s' "$_line" | tr -d '[:space:]')"
-        case "$_line" in
-            1) _choice=yes ;;
-            *) _choice=no ;;
-        esac
+        box_row '  Protocol: USB'
+    fi
+    box_row "  Probe: ${DETECTED_PROBE}"
+    _box_current_fw_row
+    box_row
+
+    detect_cartographer_plugin_version
+    if [[ -n "$FWU_PLUGIN_TRIPLET" ]]; then
+        box_row "  Klipper cartographer3d-plugin: ${FWU_PLUGIN_TRIPLET} (${FWU_PLUGIN_VERSION_RAW})"
+    elif [[ -n "$FWU_PLUGIN_VERSION_RAW" ]]; then
+        box_row "  Klipper cartographer3d-plugin: ${FWU_PLUGIN_VERSION_RAW} (could not parse X.Y.Z)"
+    elif [[ -x "$KLIPPY_PY" ]]; then
+        box_row "  Klipper cartographer3d-plugin: not installed in $KLIPPY_ENV (upgrade from your plugin source)."
+    else
+        box_row "  Klipper cartographer3d-plugin: ${KLIPPY_PY} not found; detection skipped."
+    fi
+    box_row
+
+    if ! load_firmware_rows; then
+        box_row '  No matching firmware rows in firmware_list.csv for this probe and link.'
+        box_row '  Check firmware_list.csv next to this script.'
+        box_row
+        box_rule
+        echo ""
+        return 0
     fi
 
-    case "$_choice" in
-        yes)
-            set +e
-            _fwu_send_usage_report_without_recompute
-            set -e
-            ;;
-        no)
-            printf '%s\n' "  Report not sent (you opted out)."
-            ;;
-    esac
+    n=${#FWU_VERSIONS[@]}
+    for ((i = 0; i < n; i++)); do avail+="${avail:+, }${FWU_VERSIONS[i]}"; done
+    box_row "  Available versions: $(_trunc "$avail" $((_BOX_INNER - 22)))"
+    box_row '  (newest listed first; you can choose below)'
+    box_row
+    box_rule
+    echo ""
+
+    if [[ "$FWU_PROTOCOL" == CAN && "$FWU_PROCESS" != DFU ]]; then
+        echo "${C_ACCENT}  Linux CAN network (for flashing tools that use ip link / socketcan).${C_RESET}"
+        echo "  Default is can0; use can1 or can2 if your adapter shows up that way."
+        _ask "  CAN interface [can0]: "
+        FWU_CAN_INTERFACE="$(_normalize_can_if "$REPLY")"
+        echo "  Using CAN interface: ${FWU_CAN_INTERFACE}"
+        echo ""
+    fi
+
+    echo "${C_ACCENT}  Choose firmware version: type the number for your option.${C_RESET}"
+    echo ""
+    echo "  Select firmware version:"
+    for ((i = 0; i < n; i++)); do echo "    $((i + 1)) - ${FWU_VERSIONS[i]}"; done
+    _ask "  Enter choice [1]: "
+    i="${REPLY//[^0-9]/}"
+    if [[ -z "$i" ]] || ((10#$i < 1 || 10#$i > n)); then i=1; fi
+    FWU_FW_VERSION_CHOSEN="${FWU_VERSIONS[$((10#$i - 1))]}"
+
+    maybe_upgrade_plugin
+
+    if ! _select_builds_for_version "$FWU_FW_VERSION_CHOSEN"; then
+        echo ""
+        echo "  Firmware ${FWU_FW_VERSION_CHOSEN} still needs cartographer3d-plugin ${FWU_NEED_PLUGIN:-?} or newer (see min_plugin_version in firmware_list.csv)."
+        echo "  Your Klipper env reports: ${FWU_PLUGIN_VERSION_RAW:-not detected}"
+        echo "  Try: ${KLIPPY_ENV}/bin/pip install --upgrade cartographer3d-plugin"
+        echo "  Check: ${KLIPPY_ENV}/bin/pip list | grep cartographer3d-plugin"
+        echo ""
+        return 0
+    fi
+
+    _clear
+    box_open 'Firmware recommendation'
+    box_row
+    if [[ "$FWU_PROTOCOL" == CAN && "$FWU_PROCESS" == DFU ]]; then
+        box_row "  Protocol: CAN @ ${FWU_CAN_SPEED} baud"
+    elif [[ "$FWU_PROTOCOL" == CAN ]]; then
+        box_row "  Protocol: CAN @ ${FWU_CAN_SPEED} baud, interface: ${FWU_CAN_INTERFACE}"
+    else
+        box_row '  Protocol: USB'
+    fi
+    box_row "  Probe: ${DETECTED_PROBE}   Firmware version: ${FWU_FW_VERSION_CHOSEN}"
+    _box_current_fw_row
+    box_row
+    if [[ -n "$FWU_REC_FULL_PATH" ]]; then
+        box_row '  Full build (default):'
+        box_row "    ${C_VAL}$(_trunc "${FWU_REC_FULL_PATH##*/}")${C_BODY}"
+    fi
+    if [[ -n "$FWU_REC_LITE_PATH" ]]; then
+        box_row '  Lite build:'
+        box_row "    ${C_VAL}$(_trunc "${FWU_REC_LITE_PATH##*/}")${C_BODY}"
+    fi
+    box_row
+    box_row '  Lite is for slower hosts: Raspberry Pi 2 class SBCs, or host MCUs'
+    box_row '  such as Creality K1 / Qidi, where Full can overload the bus or CPU.'
+    box_row
+    box_rule
+    echo ""
+
+    if [[ -n "$FWU_REC_FULL_PATH" && -n "$FWU_REC_LITE_PATH" ]]; then
+        echo "${C_ACCENT}  Choose build: type the number for your option.${C_RESET}"
+        echo ""
+        echo "  1 - Full (recommended). Full Klipper firmware; best for most Raspberry Pi and host PCs (default)."
+        echo "  2 - Lite. For slower hosts: Pi 2-class SBCs, or host MCUs such as Creality K1 / Qidi, where Full can overload the bus or CPU."
+        echo "  Build type:"
+        _ask "  Enter choice [1]: "
+        if [[ "$REPLY" == 2 ]]; then FWU_FW_SELECTED_KIND="lite"; else FWU_FW_SELECTED_KIND="full"; fi
+    elif [[ -n "$FWU_REC_FULL_PATH" ]]; then
+        FWU_FW_SELECTED_KIND="full"
+        echo "  (Only a Full build exists for this probe, link, and version.)"
+    else
+        FWU_FW_SELECTED_KIND="lite"
+        echo "  (Only a Lite-class build is listed for this combo.)"
+    fi
+    if [[ "$FWU_FW_SELECTED_KIND" == lite ]]; then
+        FWU_FW_SELECTED_PATH="$FWU_REC_LITE_PATH"
+    else
+        FWU_FW_SELECTED_PATH="$FWU_REC_FULL_PATH"
+    fi
+    file="${FWU_FW_SELECTED_PATH##*/}"
+
+    echo ""
+    echo "  Selected: ${FWU_FW_SELECTED_KIND}  ->  ${file}"
+    echo "  Relative path under firmware/: ${FWU_FW_SELECTED_PATH}"
+    if [[ "$FWU_PROTOCOL" == CAN && "$FWU_PROCESS" != DFU ]]; then echo "  CAN interface for flashing: ${FWU_CAN_INTERFACE}"; fi
     echo ""
 }
 
-main() {
-    show_welcome
-    read -r -p "Press Enter to continue... "
+# Recap selections before flashing (only when a file was chosen).
+show_flash_selection_summary() {
+    local pv build
+    case "$DETECTED_PROBE" in
+        v3) pv="V3" ;;
+        v4) pv="V4" ;;
+        *) pv="Unknown" ;;
+    esac
+    if [[ "$FWU_FW_SELECTED_KIND" == lite ]]; then build="Lite"; else build="Full"; fi
 
-    set +e
-    detect_probe
-    set -e
-
-    set_fwu_protocol_and_can
-
-    show_probe_detection
-    read -r -p "Press Enter to continue... "
-
-    show_firmware_recommendation
-    read -r -p "Press Enter to continue... "
-
-    if [[ -n "${FWU_FW_SELECTED_PATH:-}" ]]; then
-        show_flash_selection_summary
-        local _dflash _flash_exit
-        read -r -p "Run Klipper flash_can.py now with the selected firmware? [Y/n] " _dflash || true
-        _dflash="${_dflash:-y}"
-        _dflash="$(printf '%s' "$_dflash" | tr '[:upper:]' '[:lower:]')"
-        if [[ "$_dflash" != n* ]]; then
-            local _read_ack
-            echo ""
-            read -r -p "Did you read the above information? [Y/n] " _read_ack || true
-            _read_ack="${_read_ack:-y}"
-            _read_ack="$(printf '%s' "$_read_ack" | tr '[:upper:]' '[:lower:]')"
-            if [[ "$_read_ack" != n* ]]; then
-                set +e
-                perform_firmware_flash
-                _flash_exit=$?
-                set -e
-                if [[ "$_flash_exit" -ne 0 ]]; then
-                    printf '%s\n' "Flashing exited with status ${_flash_exit}."
-                fi
-            else
-                printf '%s\n' "  Skipping flash (you indicated you had not read the information above)."
-            fi
+    _clear
+    box_open 'Your selections'
+    box_row "  Flashing from ${C_RED}${CURRENTFW:-unknown}${C_BODY} to ${C_RED}${FWU_FW_VERSION_CHOSEN:-unknown}${C_BODY}"
+    box_row
+    box_row "  Probe version:      ${pv}"
+    box_row "  Firmware version:   ${FWU_FW_VERSION_CHOSEN:-unknown}"
+    if [[ "$FWU_PROTOCOL" == CAN ]]; then
+        box_row "  Protocol:           CAN @ ${FWU_CAN_SPEED:-?} baud"
+        if [[ "$FWU_CAN_SPEED_ASSUMED" == yes ]]; then
+            box_row "  Baud rate assumed (Moonraker did not report CANBUS_FREQUENCY; using 1000000.)"
         fi
+    else
+        box_row "  Protocol:           USB"
+    fi
+    box_row "  Build:              ${build}"
+    box_row
+    box_row "${C_BOLD}  Recovery${C_BODY}"
+    box_text "If the wrong firmware image is flashed, recovery is almost always possible by entering DFU mode and reflashing the correct file. Entering DFU can be awkward on some boards and may take several attempts; you will need a USB cable between this host and the probe."
+    box_rule
+    echo ""
+}
+
+# ----------------------------------------------------------------------------------------
+# Flashing
+# ----------------------------------------------------------------------------------------
+
+# Locate Klipper's python and a Katapult flash tool; clone Katapult only if Klipper ships none.
+resolve_flash_tools() {
+    local t
+    if [[ ! -x "$KLIPPY_PY" ]]; then
+        _err "Klipper Python not found or not executable:" "$KLIPPY_PY"
+        return 1
+    fi
+    FLASH_TOOL=""
+    for t in \
+        "${KLIPPER_DIR}/lib/canboot/flash_can.py" \
+        "${KLIPPER_DIR}/lib/katapult/flashtool.py" \
+        "${BASEDIR}/katapult/scripts/flashtool.py"; do
+        if [[ -f "$t" ]]; then
+            FLASH_TOOL="$t"
+            return 0
+        fi
+    done
+    echo "No Katapult flash tool found in Klipper; cloning Katapult into ${BASEDIR}/katapult ..."
+    if git clone --depth 1 https://github.com/Arksine/katapult.git "${BASEDIR}/katapult" &&
+        [[ -f "${BASEDIR}/katapult/scripts/flashtool.py" ]]; then
+        FLASH_TOOL="${BASEDIR}/katapult/scripts/flashtool.py"
+        return 0
+    fi
+    _err "Could not find flash_can.py or flashtool.py. Checked:" \
+        "${KLIPPER_DIR}/lib/canboot/flash_can.py" \
+        "${KLIPPER_DIR}/lib/katapult/flashtool.py" \
+        "${BASEDIR}/katapult/scripts/flashtool.py"
+    return 1
+}
+
+# Reboot the USB probe $1 (by-id path) into Katapult and wait for it -> KATAPULT_DEV.
+# With no probe path, offers a device that is already sitting in Katapult (e.g. after a failed flash).
+usb_enter_katapult() {
+    local carto="${1:-}" serial i
+    KATAPULT_DEV=""
+
+    if [[ -z "$carto" ]]; then
+        KATAPULT_DEV="$(_find_by_id katapult || true)"
+        if [[ -z "$KATAPULT_DEV" ]]; then
+            _err "No Cartographer probe found in /dev/serial/by-id/. Is it plugged in via USB?"
+            return 1
+        fi
+        echo "No Cartographer USB device found, but this device is already in the Katapult bootloader:"
+        echo "  ${KATAPULT_DEV}"
+        _ask "Is this your probe, and should it be flashed? [y/N] "
+        if [[ "$REPLY" != [Yy]* ]]; then
+            KATAPULT_DEV=""
+            return 1
+        fi
+        return 0
     fi
 
+    if [[ ! -d "${KLIPPER_DIR}/scripts" ]]; then
+        _err "Missing Klipper scripts directory:" "${KLIPPER_DIR}/scripts"
+        return 1
+    fi
+    echo "Entering bootloader via flash_usb (Cartographer: ${carto##*/}) ..."
+    (cd "${KLIPPER_DIR}/scripts" &&
+        "$KLIPPY_PY" -c 'import sys, flash_usb as u; u.enter_bootloader(sys.argv[1])' "$carto") || {
+        _err "enter_bootloader failed."
+        return 1
+    }
+
+    echo "Waiting for Katapult device to appear ..."
+    # Katapult keeps the chip serial, so prefer the device that matches this probe; only after a
+    # few seconds accept any Katapult device.
+    serial="${carto##*_}"
+    for ((i = 1; i <= 30; i++)); do
+        sleep 1
+        KATAPULT_DEV="$(_find_by_id "katapult.*${serial}" || true)"
+        if [[ -z "$KATAPULT_DEV" ]] && ((i >= 5)); then
+            KATAPULT_DEV="$(_find_by_id katapult || true)"
+        fi
+        [[ -n "$KATAPULT_DEV" ]] && return 0
+    done
+    _err "No Katapult device in /dev/serial/by-id/ after bootloader (waited ~30s)."
+    return 1
+}
+
+# _run_flash_tool <firmware.bin> <flash tool args...>
+_run_flash_tool() {
+    local bin="$1"
+    shift
+    "$KLIPPY_PY" "$FLASH_TOOL" -f "$bin" "$@" || {
+        _err "${FLASH_TOOL##*/} failed."
+        return 1
+    }
+}
+
+# Flash the selected .bin with the Katapult flash tool (USB: enter bootloader first)
+perform_firmware_flash() {
+    local fw_bin uuid_hex
+    if [[ -z "$FWU_FW_SELECTED_PATH" ]]; then
+        echo "No firmware path selected; skipping flash."
+        return 1
+    fi
+    fw_bin="${_FW_ROOT}/${FWU_FW_SELECTED_PATH}"
+    if [[ ! -f "$fw_bin" ]]; then
+        _err "Firmware file not found:" "$fw_bin"
+        return 1
+    fi
+    resolve_flash_tools || return 1
+
+    case "$FWU_PROTOCOL" in
+        USB)
+            usb_enter_katapult "$(_find_by_id cartographer || true)" || return 1
+            echo "Flashing ${fw_bin##*/} via Katapult (${KATAPULT_DEV##*/}) ..."
+            _run_flash_tool "$fw_bin" -d "$KATAPULT_DEV" || return 1
+            ;;
+        CAN)
+            # No -d: the tool talks to Katapult on the CAN bus and needs -u <canbus uuid>.
+            uuid_hex="$(_canbus_uuid_for_flash "$CARTO_CANBUS")"
+            if [[ -n "$uuid_hex" ]]; then
+                echo "Flashing ${fw_bin##*/} over CAN (interface ${FWU_CAN_INTERFACE}, uuid ${uuid_hex}) ..."
+                echo "  (CAN probes do not need a Katapult device under /dev/serial/by-id/.)"
+                _run_flash_tool "$fw_bin" -i "$FWU_CAN_INTERFACE" -u "$uuid_hex" || return 1
+            else
+                KATAPULT_DEV="$(_find_by_id katapult || true)"
+                if [[ -z "$KATAPULT_DEV" ]]; then
+                    _err "No canbus_uuid in Klipper config and no Katapult USB device in /dev/serial/by-id/." \
+                        "For a probe on the CAN bus, ensure canbus_uuid is in printer.cfg so the flash tool can use -u." \
+                        "Or connect a Katapult USB interface and try again."
+                    return 1
+                fi
+                echo "Flashing ${fw_bin##*/} via Katapult USB (${KATAPULT_DEV##*/}) ..."
+                echo "  (No canbus_uuid in config; using serial -d mode.)"
+                _run_flash_tool "$fw_bin" -d "$KATAPULT_DEV" || return 1
+            fi
+            ;;
+        *)
+            _err "Protocol is not USB or CAN; cannot flash automatically."
+            return 1
+            ;;
+    esac
+    echo "${FLASH_TOOL##*/} finished."
+}
+
+# ----------------------------------------------------------------------------------------
+# Thank you + optional anonymous usage report
+# ----------------------------------------------------------------------------------------
+
+show_thanks_and_optional_stats() {
+    local protocol="$FWU_PROTOCOL" identifier="" firmware flavour baud="" probe="$DETECTED_PROBE"
+    local -a args
+
+    case "$protocol" in
+        CAN)
+            identifier="$(_canbus_uuid_for_flash "$CARTO_CANBUS")"
+            baud="${FWU_CAN_SPEED:-$FWU_CANBUS_FREQUENCY}"
+            ;;
+        USB) identifier="$(device_name_from_serial_path "$CARTO_SERIAL")" ;;
+    esac
+    [[ "$probe" == v3 || "$probe" == v4 ]] || probe="unknown"
+    firmware="${FWU_FW_VERSION_CHOSEN:-unknown}"
+    if [[ "$FWU_FW_SELECTED_KIND" == lite ]]; then flavour="Lite"; else flavour="Full"; fi
+
+    if [[ -z "$identifier" ]]; then
+        _clear
+        box_open 'Thank you'
+        box_text "Thank you for updating your Cartographer probe firmware."
+        box_rule
+        echo ""
+        echo "  No anonymous report is available (need USB or CAN with serial / canbus_uuid from config)."
+        echo ""
+        return 0
+    fi
+
+    while true; do
+        _clear
+        box_open 'Thank you'
+        box_text "Thank you for updating your Cartographer probe firmware."
+        box_text "Optional anonymous usage report - see exactly what is sent below."
+        box_text "Why this helps: we learn how many probes are in use and which firmware, USB vs CAN, and Full vs Lite are common - to focus support and testing."
+        box_row "${C_BOLD}  What we send (one anonymous GET request)${C_BODY}"
+        box_row "    protocol:      ${C_VAL}${protocol}${C_BODY}"
+        box_row "    probe_version: ${C_VAL}${probe}${C_BODY}"
+        box_row "    identifier:    ${C_VAL}$(_trunc "$identifier" $((_BOX_INNER - 20)))${C_BODY}"
+        box_row "    firmware:      ${C_VAL}${firmware}${C_BODY}"
+        box_row "    flavour:       ${C_VAL}${flavour}${C_BODY}"
+        if [[ "$protocol" == CAN ]]; then
+            box_row "    baudrate:      ${C_VAL}${baud:-(not set; omitted from request)}${C_BODY}"
+        fi
+        box_row "${C_BOLD}  What is not sent${C_BODY}"
+        box_text "No Klipper config, printer name, location, or account details. Identifier above is an anonymous probe id. Aggregate stats only; never sold."
+        box_rule
+        echo ""
+        echo "  Send anonymous report:"
+        echo "    1 - Send the report above"
+        echo "    2 - Do not send"
+        _ask "  Enter 1 or 2: "
+        if [[ "$REPLY" == 1 ]]; then break; fi
+        if [[ "$REPLY" == 2 || "$_ASK_EOF" == 1 ]]; then
+            echo "  Report not sent (you opted out)."
+            echo ""
+            return 0
+        fi
+    done
+
+    args=(
+        -sS -f -G "$_FWU_REPORT_BASE" -o /dev/null --connect-timeout 10 --max-time 25
+        --data-urlencode "protocol=${protocol}"
+        --data-urlencode "identifier=${identifier}"
+        --data-urlencode "firmware=${firmware}"
+        --data-urlencode "flavour=${flavour}"
+        --data-urlencode "probe_version=${probe}"
+    )
+    if [[ -n "$baud" ]]; then args+=(--data-urlencode "baudrate=${baud}"); fi
+    if curl "${args[@]}"; then
+        echo "  Anonymous usage report sent, THANK YOU!"
+    else
+        echo "  Anonymous report could not be sent (network or server error)." >&2
+    fi
+    echo ""
+}
+
+# ----------------------------------------------------------------------------------------
+# Flow 1: update the firmware on an installed probe
+# ----------------------------------------------------------------------------------------
+
+run_update() {
+    detect_probe
+    show_probe_detection
+    if [[ -n "$FWU_DFU_DEVICE" && "$FWU_PROTOCOL" == unknown ]]; then
+        _ask "  Recover the device in DFU mode now? [y/N] "
+        if [[ "$REPLY" == [Yy]* ]]; then
+            run_dfu_flash
+            return
+        fi
+    fi
+    _pause
+
+    choose_firmware
+    _pause
+    [[ -n "$FWU_FW_SELECTED_PATH" ]] || return 0
+
+    show_flash_selection_summary
+    _ask "Flash the selected firmware now? [Y/n] "
+    if [[ "$REPLY" == [Nn]* ]]; then
+        echo "  Nothing was flashed."
+        return 0
+    fi
+    echo ""
+    _ask "Did you read the above information? [Y/n] "
+    if [[ "$REPLY" == [Nn]* ]]; then
+        echo "  Skipping flash (you indicated you had not read the information above)."
+        return 0
+    fi
+
+    if ! perform_firmware_flash; then
+        echo "Flashing did not complete; see the messages above. Nothing has been reported."
+        return 1
+    fi
+    offer_firmware_restart
+    echo ""
+    _pause
     show_thanks_and_optional_stats
+}
+
+# ----------------------------------------------------------------------------------------
+# Flow 3: recover a probe that is in DFU mode (STM32 bootloader, 0483:df11) with dfu-util.
+# DFU says nothing about what the board is, so the user confirms the probe type and picks
+# how the probe will be connected; a combined Katapult + Cartographer image is then written.
+# ----------------------------------------------------------------------------------------
+
+# Flash size reported by the DFU device decides V3 (STM32F042, 32 KB) or V4 (STM32G431, 128 KB).
+# Sets FWU_DFU_FLASH_KB and FWU_DFU_GUESS (v3 | v4 | empty). Uses DFU_SUDO.
+_dfu_guess_probe() {
+    local out re='/0x08000000/0*([0-9]+)\*0*([0-9]+)K'
+    FWU_DFU_FLASH_KB=""
+    FWU_DFU_GUESS=""
+    out="$("${DFU_SUDO[@]}" dfu-util -l 2>/dev/null || true)"
+    [[ "$out" =~ $re ]] || return 0
+    FWU_DFU_FLASH_KB=$((10#${BASH_REMATCH[1]} * 10#${BASH_REMATCH[2]}))
+    if ((FWU_DFU_FLASH_KB <= 32)); then
+        FWU_DFU_GUESS="v3"
+    elif ((FWU_DFU_FLASH_KB >= 64)); then
+        FWU_DFU_GUESS="v4"
+    fi
+}
+
+run_dfu_flash() {
+    local -a lines=() links=() labels=()
+    local line re='Bus ([0-9]+) Device ([0-9]+)' node="" i fw_bin out rc dev speed
+
+    FWU_PROCESS="DFU"
+    CURRENTFW=""
+    _clear
+    box_open 'Recover a probe in DFU mode'
+    box_row
+    box_text "DFU mode is the processor's built-in bootloader. It is how a probe is recovered when it no longer shows up as a Cartographer or Katapult device, for example after a failed or wrong flash."
+    box_row
+    box_text "This writes a combined Katapult + Cartographer image with dfu-util. It replaces everything on the probe, bootloader included."
+    box_row
+    box_rule
+    echo ""
+
+    if ! command -v dfu-util >/dev/null 2>&1; then
+        _err "dfu-util is not installed. Install it and run this again:" "  sudo apt install dfu-util"
+        return 1
+    fi
+
+    while true; do
+        lines=()
+        while IFS= read -r line; do
+            [[ -n "$line" ]] && lines+=("$line")
+        done < <(_dfu_devices)
+        ((${#lines[@]} == 1)) && break
+        if ((${#lines[@]} > 1)); then
+            echo "  ${#lines[@]} devices in DFU mode are connected:"
+            printf '    %s\n' "${lines[@]}"
+            echo "  Unplug all but the probe so the right one is flashed."
+        else
+            echo "  No device in DFU mode (USB id 0483:df11) is connected."
+            echo "  Put the probe in DFU mode and connect it to this host with a USB cable."
+        fi
+        _ask "  Press Enter to look again, or type q to stop: "
+        if [[ "$REPLY" == [Qq]* || "$_ASK_EOF" == 1 ]]; then return 0; fi
+        echo ""
+    done
+    echo "  Found: ${lines[0]}"
+    echo ""
+
+    # dfu-util needs write access to the USB device; that usually means root
+    DFU_SUDO=()
+    if [[ "${lines[0]}" =~ $re ]]; then node="/dev/bus/usb/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"; fi
+    if ((EUID != 0)) && [[ -z "$node" || ! -w "$node" ]]; then
+        echo "  dfu-util needs root for this USB device, so sudo may ask for your password."
+        DFU_SUDO=(sudo)
+    fi
+
+    _dfu_guess_probe
+    DETECTED_PROBE="unknown"
+    echo "${C_RED}  Every STM32 board looks the same in DFU mode. Make sure this device is your Cartographer${C_RESET}"
+    echo "${C_RED}  probe and not a mainboard or toolhead board.${C_RESET}"
+    echo ""
+    if [[ -n "$FWU_DFU_GUESS" ]]; then
+        echo "  The device reports ${FWU_DFU_FLASH_KB} KB of flash, which matches a Cartographer ${FWU_DFU_GUESS^^}."
+        _ask "  Is this device your Cartographer ${FWU_DFU_GUESS^^}? [y/N] "
+        if [[ "$REPLY" != [Yy]* ]]; then
+            echo "  Nothing was flashed."
+            return 0
+        fi
+        DETECTED_PROBE="$FWU_DFU_GUESS"
+    else
+        echo "  The probe type could not be read from the device."
+        echo "  Which probe is it?"
+        echo "    3 - Cartographer V3"
+        echo "    4 - Cartographer V4"
+        _ask "  Enter 3 or 4 (anything else stops): "
+        case "$REPLY" in
+            3) DETECTED_PROBE="v3" ;;
+            4) DETECTED_PROBE="v4" ;;
+            *)
+                echo "  Nothing was flashed."
+                return 0
+                ;;
+        esac
+    fi
+    echo ""
+
+    # Offer only the connections firmware_list.csv has a DFU image for
+    FWU_CAN_SPEED_ASSUMED="no"
+    for i in USB: CAN:1000000 CAN:500000 CAN:250000; do
+        FWU_PROTOCOL="${i%%:*}"
+        FWU_CAN_SPEED="${i#*:}"
+        load_firmware_rows || continue
+        links+=("$i")
+        if [[ "$FWU_PROTOCOL" == USB ]]; then labels+=("USB"); else labels+=("CAN at ${FWU_CAN_SPEED} baud"); fi
+    done
+    if ((${#links[@]} == 0)); then
+        _err "firmware_list.csv has no DFU image for a Cartographer ${DETECTED_PROBE^^}."
+        return 1
+    fi
+    echo "  How will the probe be connected to the printer once it is flashed?"
+    for i in "${!links[@]}"; do echo "    $((i + 1)) - ${labels[i]}"; done
+    while true; do
+        _ask "  Enter choice: "
+        [[ "$_ASK_EOF" == 1 ]] && return 0
+        i="${REPLY//[^0-9]/}"
+        [[ -n "$i" ]] && ((10#$i >= 1 && 10#$i <= ${#links[@]})) && break
+    done
+    i="${links[$((10#$i - 1))]}"
+    FWU_PROTOCOL="${i%%:*}"
+    FWU_CAN_SPEED="${i#*:}"
+
+    choose_firmware
+    [[ -n "$FWU_FW_SELECTED_PATH" ]] || return 0
+    fw_bin="${_FW_ROOT}/${FWU_FW_SELECTED_PATH}"
+    if [[ ! -f "$fw_bin" ]]; then
+        _err "Firmware file not found:" "$fw_bin"
+        return 1
+    fi
+
+    _clear
+    box_open 'Check before flashing'
+    box_row
+    box_row "  Device:     $(_trunc "${lines[0]}" $((_BOX_INNER - 14)))"
+    box_row "  Probe:      Cartographer ${DETECTED_PROBE^^}"
+    if [[ "$FWU_PROTOCOL" == CAN ]]; then
+        box_row "  Connection: CAN at ${FWU_CAN_SPEED} baud"
+    else
+        box_row '  Connection: USB'
+    fi
+    box_row "  Firmware:   ${FWU_FW_VERSION_CHOSEN} (${FWU_FW_SELECTED_KIND:-full})"
+    box_row "  File:       ${C_VAL}$(_trunc "${fw_bin##*/}" $((_BOX_INNER - 14)))${C_BODY}"
+    box_row
+    _plugin_requirement_for "$FWU_FW_VERSION_CHOSEN"
+    if [[ -n "$FWU_NEED_PLUGIN" ]]; then
+        box_text "Klipper needs cartographer3d-plugin ${FWU_NEED_PLUGIN} or newer to use this firmware (found: ${FWU_PLUGIN_VERSION_RAW:-none})."
+        box_row
+    fi
+    box_text "Everything on the device is replaced, including its bootloader. If this goes wrong, put the probe back in DFU mode and run this again."
+    box_row
+    box_rule
+    echo ""
+    _ask "  Flash this image to the device in DFU mode? [y/N] "
+    if [[ "$REPLY" != [Yy]* ]]; then
+        echo "  Nothing was flashed."
+        return 0
+    fi
+
+    echo ""
+    echo "  ${DFU_SUDO[*]:+${DFU_SUDO[*]} }dfu-util -d 0483:df11 -R -a 0 -s 0x08000000:leave -D ${fw_bin}"
+    echo ""
+    out="$(mktemp)"
+    rc=0
+    "${DFU_SUDO[@]}" dfu-util -d 0483:df11 -R -a 0 -s 0x08000000:leave -D "$fw_bin" 2>&1 | tee "$out" || rc=$?
+    # ":leave" makes some chips drop off the bus before dfu-util reads the final status, which it
+    # reports as an error even though the image is written; trust its own "downloaded" line.
+    if ((rc != 0)) && ! grep -q 'File downloaded successfully' "$out"; then
+        rm -f "$out"
+        _err "dfu-util did not finish. The probe has not been flashed correctly;" \
+            "leave it in DFU mode (or put it back) and try again."
+        return 1
+    fi
+    rm -f "$out"
+
+    echo ""
+    echo "${C_BOLD}  The image was written. Waiting for the probe to restart ...${C_RESET}"
+    dev=""
+    for ((i = 0; i < 10; i++)); do
+        sleep 1
+        dev="$(_find_by_id '^usb-(Cartographer|katapult)' || true)"
+        [[ -n "$dev" ]] && break
+    done
+    echo ""
+    if [[ "$FWU_PROTOCOL" == USB ]]; then
+        if [[ -n "$dev" ]]; then
+            echo "  The probe is back on USB as:"
+            echo "    ${dev}"
+            echo "  Check the serial: line in [mcu cartographer] / [mcu scanner] matches it."
+        else
+            echo "  The probe has not shown up on USB yet. Unplug it and plug it back in, then check"
+            echo "  /dev/serial/by-id/ for a usb-Cartographer_ device."
+        fi
+        offer_firmware_restart
+    else
+        speed="$FWU_CAN_SPEED"
+        echo "  The probe now talks CAN at ${speed} baud, so it will not show up on USB."
+        echo "  Unplug it, wire it to your CAN bus, and put its canbus_uuid in [mcu cartographer]"
+        echo "  or [mcu scanner]. Your CAN bus must run at ${speed} baud."
+    fi
+    echo ""
+}
+
+# ----------------------------------------------------------------------------------------
+# Flow 2: change how a probe is connected, without DFU mode (the first half was v4_switch.sh)
+#   USB -> CAN: 1. flash a Katapult deployer over USB - it replaces the bootloader with CAN Katapult
+#               2. the user re-wires the probe for CAN
+#               3. flash CAN firmware over the CAN bus
+#   CAN -> USB: 1. flash a Katapult deployer over CAN - it replaces the bootloader with USB Katapult
+#               2. the user connects the probe by USB
+#               3. flash USB firmware through Katapult
+# ----------------------------------------------------------------------------------------
+
+# Katapult deployer for probe $1 (v3 | v4) and target $2 (usb | 1000000 | 500000 | 250000)
+# -> full path in FWU_DEPLOYER; fails when there is none or the file is missing.
+_deployer_for() {
+    local f=""
+    case "$1:$2" in
+        v3:usb) f="v2-v3/katapult-deployer/katapult-deployer-usb.bin" ;;
+        v3:1000000) f="v2-v3/katapult-deployer/katapult-deployer-1m.bin" ;;
+        v3:500000) f="v2-v3/katapult-deployer/katapult-deployer-500k.bin" ;;
+        v3:250000) f="v2-v3/katapult-deployer/katapult-deployer-250k.bin" ;;
+        v4:usb) f="v4/katapult-deployer/katapult_deployer_v4_USB.bin" ;;
+        v4:1000000) f="v4/katapult-deployer/katapult_deployer_v4_CAN_1M.bin" ;;
+        v4:500000) f="v4/katapult-deployer/katapult_deployer_v4_CAN_500K.bin" ;;
+        v4:250000) f="v4/katapult-deployer/katapult_deployer_v4_CAN_250K.bin" ;;
+    esac
+    FWU_DEPLOYER=""
+    [[ -n "$f" && -f "${_FW_ROOT}/${f}" ]] || return 1
+    FWU_DEPLOYER="${_FW_ROOT}/${f}"
+}
+
+# Probe type from the MCU in a USB device name: prints v3, v4 or nothing
+_probe_from_usb_name() {
+    shopt -s nocasematch
+    if [[ "$1" == *stm32f042* ]]; then
+        echo v3
+    elif [[ "$1" == *stm32g431* || "$1" == *stm32g474* ]]; then
+        echo v4
+    fi
+    shopt -u nocasematch
+}
+
+# Ask "V3 or V4?" -> DETECTED_PROBE (unknown when the user backs out)
+_ask_probe_type() {
+    echo "  Which probe is it?"
+    echo "    3 - Cartographer V3"
+    echo "    4 - Cartographer V4"
+    _ask "  Enter 3 or 4 (anything else stops): "
+    case "$REPLY" in
+        3) DETECTED_PROBE="v3" ;;
+        4) DETECTED_PROBE="v4" ;;
+        *) DETECTED_PROBE="unknown" ;;
+    esac
+}
+
+_show_v4_picture() {
+    cat <<'EOF'
+                                                                                               
+       ................................::::::::::::::::::::-------------=============.         
+    .:+++#%*+*#+=+#*#*%%*+*%#++#%%*-=====+++++++++++++++=:#%%%%%##%#%%%%#*##+%#==*%+-=#:.      
+    .##+=#%*++%%%%%%%%#%%#%%#%%%%%#-======++++**++++++++=-#%%%%%%%%%#*%%%+*#+#%#*%%#*#%=.      
+    :#%%%%%%%%%%%%%%#%%%%%%%%%%%#*#--==++=+++++++++++++==:#%%%%%%%%#%%%%%*#%%%%##%%#*+=-.      
+    :*+#%%%%%%%%%%%%%%%%%%%%%%%##*#--=+++++++++++*++++++=:#%%%%%%%%%*%%%#%%%%%%%%#%%#+=-.      
+    :###%%%%%#%%%#%#%%%%%%%%%%%#%%#-==--==============-==:##%#%%%%#%%%%#%%#%#%%%%#%%*==-.      
+    :#%%%%%%%%%%%%%%%%##%%%%%%%%%%#---:=++##%######***:--:*%%%*%%%%%%%%%%%%%#%%%##%###*=.      
+    :#%##%%%##%###*#%%%#%%%%%%%+#**#%%%%%%%%@%@@@@%@@%%%%%%%%%%%%%%%%%%%%%%%*%%%%%%*##*+.      
+    :#%#####%%#%%%%%%%%%%%%%%%%%#**%%%%###%%%#%%%@%#####%%%##*#%%##%#%%%%%#%#%%%%%%###*+.      
+    :##*==##**+#%%%#*##%%#%%%%%%##*%%%%%#***%#%%#**#%%%%%%%%##%%%%%%%%%%%%#%**#%#%%%#%%+.      
+    :###########%#%**#%**%%%%%%%%%%%%%%#%#%#%=#*###++%%%%%%%%%%%%%%%%%%%%%%%%%%%##%%%%%+.      
+    .##*++##***#%#%*#*#*##***%*%*%***%%#####%%%%%*###%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%+.      
+    .##*++#%***#%%#**+*++*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%+.      
+    .#%%%#*##%%%%%%##***+*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%+.      
+    .*%%%%%%%%%%%%%%*+%%%%%%%%%%%%%%%%%%%%%%%%%*-:-#%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%+.      
+    .*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%#*+*%%#+:-*%*--#%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%+.      
+    .*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%=:=+=:::-#%%%%%+:-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%+.      
+    .*%%%#*++*#%%%%%%%%%%%%%%%%%%%%=:=#%%%%%#++*#%%%%%-:+%%%%%%%%%%%%%%%%%%%%#++=-=+*%%+.      
+    .*#+-=====+=+%%%%%%%%%%%%%%%#+-=#+====--=+++=::=*%%*-:+#%%%%%%%%%%%%%%%#+:==---=-=**.      
+    .*+==......=++%%######%##+=-:=#=:=#####%%%%%%%#+-:-*%#=:-=*##########%%++=... ..-===.      
+    .+--:.    .:-=#*----------=#*-:-%#=::::::+##%#***#*-::=*#+=----------*#--:.    .:::-.      
+    .++=-.    .-=+%*:::::::::::-=++=:-+#%%%%#+=--=++=-:-+*+=---::::::::::+%*+=... ..-=++..     
+    .*#=:=--:-=-=#%*-----------::-=*#%%#*+==------==+#%#+-:::------------+%%*-==--==-=#*.      
+    .+%%#++--=+#%%%#----=====---:::::::-=*#%%%%%%%%*=-:::::--============*%%%%#++=+*%%%*.      
+     :*%%%%%%%%%%%%#+++++++++***#%%%%%%%%%%%%%%%%%%%%%%%%%%%###**++++++++#%%%%%%%%%%%%*..      
+     ..=#%%%%%%%%%%%*+++#%%%%%%%+%%%%%%%%%%%%%%%%%%%%=#%%%%%%%%%%#=-*+-=+%%%%%%%%%%#=:.        
+       ...:+#%%%%%%*=%%%#=+=-=**-+=*-+=*-==+==*-+-#++=+++=+*==*%%%*-+++%=+%%%%%%+:....         
+            ..:+#%%#=+*=+=*===##-*=+-*=+-==#+-+-*-+=*=##++=+++*%%*=-++--=%%#*-...              
+                ..:=*#%%%%%%%%%%%%%%%%+++#%%%%%%%+%%%%%%%%%%%%%%%%%%%%%#+-...                  
+                   ...:=*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%*-..                       
+                         .:=#%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%#=..                           
+                            ..:=*#%%%%%%%%%%%%%%%%%%%%%%%%%%*=:..                              
+                                ..:-*#%%%%%%%%%%%%%%%%%%*=:....                                
+                                     ..-*%%%%%%%%%%%#=....                                     
+                                         ...........                                           
+EOF
+}
+
+_can_interface_is_up() {
+    local out
+    out="$(ip -o link show "$1" 2>/dev/null)" || return 1
+    [[ "$out" =~ \<[^\>]*UP[^\>]*\> ]]
+}
+
+switch_to_can() {
+    local carto uuid="" fw_bin re i speed
+    local -a speeds=()
+
+    _clear
+    box_open 'Switch a probe from USB to CAN'
+    box_row
+    box_text "This converts a Cartographer V3 or V4 that is currently connected over USB to CAN bus firmware."
+    box_row
+    box_text "Step 1: the Katapult bootloader is replaced with its CAN version, over USB."
+    box_text "Step 2: you unplug the probe and re-install it wired for CAN."
+    box_text "Step 3: the CAN firmware is flashed over the CAN bus."
+    box_row
+    box_text "After step 1 the probe no longer answers on USB. Going back needs the CAN to USB switch or DFU mode."
+    box_row
+    box_rule
+    echo ""
+
+    resolve_flash_tools || return 1
+
+    echo "Detecting your Cartographer device..."
+    carto="$(_find_by_id '^usb-Cartographer_' || true)"
+    if [[ -z "$carto" ]]; then
+        _err "No Cartographer probe found on USB ports!" "Is the probe connected via USB?"
+        return 1
+    fi
+    echo "Your Cartographer device is: ${carto}"
+    echo ""
+
+    DETECTED_PROBE="$(_probe_from_usb_name "${carto##*/}")"
+    if [[ "$DETECTED_PROBE" == v4 ]]; then
+        echo "Please confirm that your probe is a Cartographer V4:"
+        echo ""
+        _show_v4_picture
+        echo ""
+        _ask "Can you confirm this is a Cartographer V4 probe? (y/n): "
+        [[ "$REPLY" == [Yy]* ]] || DETECTED_PROBE="unknown"
+    elif [[ "$DETECTED_PROBE" == v3 ]]; then
+        _ask "The device name says this is a Cartographer V3. Is that right? (y/n): "
+        [[ "$REPLY" == [Yy]* ]] || DETECTED_PROBE="unknown"
+    else
+        echo "The probe type could not be read from the device name."
+        _ask_probe_type
+    fi
+    if [[ "$DETECTED_PROBE" == unknown ]]; then
+        echo "Exiting; the probe has not been changed."
+        return 1
+    fi
+
+    # The CAN uuid is derived from the chip serial; the Cartographer3D API maps USB name -> uuid (V4 only)
+    if [[ "$DETECTED_PROBE" == v4 ]]; then
+        echo "Querying API for device UUID..."
+        re='"device_uuid"[[:space:]]*:[[:space:]]*"([^"]+)"'
+        if query_cartographer_api "${_API_BASE}/$(_urlencode "${carto##*/}")" && [[ "$_API_JSON" =~ $re ]]; then
+            uuid="$(_canbus_uuid_for_flash "${BASH_REMATCH[1]}")"
+        fi
+    fi
+    if [[ -n "$uuid" ]]; then
+        echo "Device UUID: ${uuid}"
+    else
+        echo "The probe's CAN UUID is not known yet. It will be read from the CAN bus once the"
+        echo "probe is re-installed."
+    fi
+    echo ""
+
+    for speed in 1000000 500000 250000; do
+        _deployer_for "$DETECTED_PROBE" "$speed" && speeds+=("$speed")
+    done
+    if ((${#speeds[@]} == 0)); then
+        _err "No CAN Katapult deployer for a Cartographer ${DETECTED_PROBE^^} under ${_FW_ROOT}."
+        return 1
+    fi
+    echo "  What speed does your CAN bus run at?"
+    for i in "${!speeds[@]}"; do
+        echo "    $((i + 1)) - ${speeds[i]} baud$( ((i == 0)) && echo ' (default)')"
+    done
+    _ask "  Enter choice [1]: "
+    i="${REPLY//[^0-9]/}"
+    if [[ -z "$i" ]] || ((10#$i < 1 || 10#$i > ${#speeds[@]})); then i=1; fi
+    speed="${speeds[$((10#$i - 1))]}"
+    _deployer_for "$DETECTED_PROBE" "$speed"
+
+    # From here the probe is treated like any probe on CAN, so the normal screens are reused
+    FWU_V4_VIA="usb_name"
+    FWU_PROTOCOL="CAN"
+    FWU_CAN_SPEED="$speed"
+    FWU_CAN_SPEED_ASSUMED="no"
+    CARTO_SERIAL=""
+    CARTO_CANBUS="$uuid"
+
+    choose_firmware
+    if [[ -z "$FWU_FW_SELECTED_PATH" ]]; then
+        echo "No CAN firmware could be selected; the probe has not been changed."
+        return 1
+    fi
+    fw_bin="${_FW_ROOT}/${FWU_FW_SELECTED_PATH}"
+    if [[ ! -f "$fw_bin" ]]; then
+        _err "Firmware file not found:" "$fw_bin"
+        return 1
+    fi
+    _pause
+
+    show_flash_selection_summary
+    _ask "Switch this probe from USB to CAN now? [y/N] "
+    if [[ "$REPLY" != [Yy]* ]]; then
+        echo "  Nothing was flashed; the probe is unchanged."
+        return 0
+    fi
+
+    echo ""
+    echo "-------------------------------------------------------------"
+    echo "Switching your Cartographer ${DETECTED_PROBE^^} to CAN (${speed}) Katapult..."
+    echo "-------------------------------------------------------------"
+    usb_enter_katapult "$carto" || return 1
+    echo "Your Katapult device is: ${KATAPULT_DEV}"
+    _run_flash_tool "$FWU_DEPLOYER" -d "$KATAPULT_DEV" || return 1
+    echo "Giving the deployer a moment to install CAN Katapult - do not unplug yet ..."
+    sleep 5
+
+    _clear
+    echo "${C_RED}${C_BOLD}Please unplug the USB probe and re-install it in CAN mode.${C_RESET}"
+    echo ""
+    echo "This script can finish the job once the probe is on the CAN bus. To do it by hand"
+    echo "later (for example after a power cycle), run:"
+    echo ""
+    echo "${C_GREEN}${KLIPPY_PY} ${FLASH_TOOL} -i ${FWU_CAN_INTERFACE} -f ${fw_bin} -u ${uuid:-<canbus uuid>}${C_RESET}"
+    echo ""
+    echo "Then replace the probe's serial: line in your Klipper config with:"
+    echo ""
+    echo "${C_GREEN}canbus_uuid: ${uuid:-<canbus uuid>}${C_RESET}"
+    echo ""
+    echo "-------------------------------------------------------------"
+
+    while true; do
+        echo ""
+        _ask "Press Enter when the probe is connected via CAN to flash it now, or type q to finish by hand later: "
+        if [[ "$REPLY" == [Qq]* || "$_ASK_EOF" == 1 ]]; then
+            echo "You can run the commands above manually when ready."
+            return 0
+        fi
+        if ! _can_interface_is_up "$FWU_CAN_INTERFACE"; then
+            echo "CAN interface (${FWU_CAN_INTERFACE}) is not up. Please connect the probe via CAN first."
+            continue
+        fi
+        if [[ -z "$CARTO_CANBUS" ]]; then
+            echo "Looking for Katapult devices on ${FWU_CAN_INTERFACE} ..."
+            "$KLIPPY_PY" "$FLASH_TOOL" -i "$FWU_CAN_INTERFACE" -q || true
+            _ask "Enter the probe's UUID from the list above (blank to retry): "
+            CARTO_CANBUS="$(_canbus_uuid_for_flash "$REPLY")"
+            [[ -n "$CARTO_CANBUS" ]] || continue
+        fi
+        if perform_firmware_flash; then break; fi
+        echo "Flashing over CAN failed. Check wiring, termination and that the bus runs at ${speed} baud, then try again."
+    done
+
+    echo ""
+    echo "-------------------------------------------------------------"
+    echo "Flash complete! Remember to set this in your Klipper config:"
+    echo "  canbus_uuid: ${CARTO_CANBUS}"
+    echo "-------------------------------------------------------------"
+    _pause
+    show_thanks_and_optional_stats
+}
+
+switch_to_usb() {
+    local uuid fw_bin i dev="" mcu
+
+    _clear
+    box_open 'Switch a probe from CAN to USB'
+    box_row
+    box_text "This converts a Cartographer V3 or V4 that is currently connected over CAN bus to USB firmware."
+    box_row
+    box_text "Step 1: the Katapult bootloader is replaced with its USB version, over the CAN bus."
+    box_text "Step 2: you disconnect the probe from CAN and connect it with a USB cable."
+    box_text "Step 3: the USB firmware is flashed over USB."
+    box_row
+    box_text "After step 1 the probe no longer answers on CAN. Going back needs the USB to CAN switch or DFU mode."
+    box_row
+    box_rule
+    echo ""
+
+    resolve_flash_tools || return 1
+
+    echo "Looking for your probe in the Klipper config..."
+    detect_probe
+    uuid="$(_canbus_uuid_for_flash "$CARTO_CANBUS")"
+    if [[ -n "$uuid" ]]; then
+        echo "  canbus_uuid from your config: ${uuid}"
+    else
+        echo "  No canbus_uuid for the probe was found in klippy.log or your config."
+    fi
+    if [[ "$DETECTED_PROBE" == v3 || "$DETECTED_PROBE" == v4 ]]; then
+        _ask "  This looks like a Cartographer ${DETECTED_PROBE^^}. Is that right? (y/n): "
+        [[ "$REPLY" == [Yy]* ]] || _ask_probe_type
+    else
+        echo "  The probe type could not be detected."
+        _ask_probe_type
+    fi
+    if [[ "$DETECTED_PROBE" == unknown ]]; then
+        echo "Exiting; the probe has not been changed."
+        return 1
+    fi
+    if ! _deployer_for "$DETECTED_PROBE" usb; then
+        _err "No USB Katapult deployer for a Cartographer ${DETECTED_PROBE^^} under ${_FW_ROOT}."
+        return 1
+    fi
+    echo ""
+
+    # Firmware for the probe as it will be: on USB
+    FWU_PROTOCOL="USB"
+    FWU_CAN_SPEED=""
+    FWU_CAN_SPEED_ASSUMED="no"
+    CARTO_SERIAL=""
+    choose_firmware
+    if [[ -z "$FWU_FW_SELECTED_PATH" ]]; then
+        echo "No USB firmware could be selected; the probe has not been changed."
+        return 1
+    fi
+    fw_bin="${_FW_ROOT}/${FWU_FW_SELECTED_PATH}"
+    if [[ ! -f "$fw_bin" ]]; then
+        _err "Firmware file not found:" "$fw_bin"
+        return 1
+    fi
+
+    echo "  Default CAN interface is can0; use can1 or can2 if your adapter shows up that way."
+    _ask "  CAN interface the probe is on now [can0]: "
+    FWU_CAN_INTERFACE="$(_normalize_can_if "$REPLY")"
+    if ! _can_interface_is_up "$FWU_CAN_INTERFACE"; then
+        _err "CAN interface (${FWU_CAN_INTERFACE}) is not up; the probe has not been changed."
+        return 1
+    fi
+    while [[ -z "$uuid" ]]; do
+        echo "  Looking for devices on ${FWU_CAN_INTERFACE} ..."
+        "$KLIPPY_PY" "$FLASH_TOOL" -i "$FWU_CAN_INTERFACE" -q || true
+        _ask "  Enter the probe's canbus_uuid (blank stops): "
+        [[ -n "$REPLY" ]] || {
+            echo "Exiting; the probe has not been changed."
+            return 1
+        }
+        uuid="$(_canbus_uuid_for_flash "$REPLY")"
+    done
+
+    _clear
+    box_open 'Check before switching'
+    box_row
+    box_row "  Probe:        Cartographer ${DETECTED_PROBE^^}"
+    box_row "  On CAN now:   ${FWU_CAN_INTERFACE}, uuid ${uuid}"
+    box_row "  Bootloader:   ${C_VAL}$(_trunc "${FWU_DEPLOYER##*/}" $((_BOX_INNER - 16)))${C_BODY}"
+    box_row "  USB firmware: ${FWU_FW_VERSION_CHOSEN} (${FWU_FW_SELECTED_KIND:-full})"
+    box_row "  File:         ${C_VAL}$(_trunc "${fw_bin##*/}" $((_BOX_INNER - 16)))${C_BODY}"
+    box_row
+    box_text "After the bootloader is replaced the probe stops answering on CAN, and Klipper will lose its connection to it until the switch is finished and your config is updated."
+    box_row
+    box_rule
+    echo ""
+    _ask "Switch this probe from CAN to USB now? [y/N] "
+    if [[ "$REPLY" != [Yy]* ]]; then
+        echo "  Nothing was flashed; the probe is unchanged."
+        return 0
+    fi
+
+    echo ""
+    echo "-------------------------------------------------------------"
+    echo "Switching your Cartographer ${DETECTED_PROBE^^} to USB Katapult..."
+    echo "-------------------------------------------------------------"
+    _run_flash_tool "$FWU_DEPLOYER" -i "$FWU_CAN_INTERFACE" -u "$uuid" || return 1
+    echo "Giving the deployer a moment to install USB Katapult - do not unplug yet ..."
+    sleep 5
+
+    _clear
+    echo "${C_RED}${C_BOLD}Please disconnect the probe from CAN and connect it to this host with a USB cable.${C_RESET}"
+    echo ""
+    echo "This script can finish the job once the probe is on USB. To do it by hand later,"
+    echo "find the probe with  ls /dev/serial/by-id/  (it is named usb-katapult_...) and run:"
+    echo ""
+    echo "${C_GREEN}${KLIPPY_PY} ${FLASH_TOOL} -f ${fw_bin} -d /dev/serial/by-id/<usb-katapult_...>${C_RESET}"
+    echo ""
+    echo "-------------------------------------------------------------"
+
+    if [[ "$DETECTED_PROBE" == v3 ]]; then mcu="stm32f042"; else mcu="stm32g4"; fi
+    while true; do
+        echo ""
+        _ask "Press Enter when the probe is connected via USB to flash it now, or type q to finish by hand later: "
+        if [[ "$REPLY" == [Qq]* || "$_ASK_EOF" == 1 ]]; then
+            echo "You can run the command above manually when ready."
+            return 0
+        fi
+        # Prefer the Katapult device with this probe's processor; otherwise any Katapult device, confirmed
+        dev="$(_find_by_id "^usb-katapult_${mcu}" || true)"
+        if [[ -z "$dev" ]]; then
+            dev="$(_find_by_id katapult || true)"
+            if [[ -z "$dev" ]]; then
+                echo "No Katapult device found in /dev/serial/by-id/. Check the USB cable and try again."
+                continue
+            fi
+            _ask "Found ${dev##*/}. Is this your probe? [y/N] "
+            [[ "$REPLY" == [Yy]* ]] || continue
+        fi
+        echo "Flashing ${fw_bin##*/} via Katapult (${dev##*/}) ..."
+        if _run_flash_tool "$fw_bin" -d "$dev"; then break; fi
+        echo "Flashing over USB failed. Check the cable and try again."
+    done
+
+    echo ""
+    echo "Waiting for the probe to restart ..."
+    CARTO_SERIAL=""
+    for ((i = 0; i < 10; i++)); do
+        sleep 1
+        CARTO_SERIAL="$(_find_by_id '^usb-Cartographer_' || true)"
+        [[ -n "$CARTO_SERIAL" ]] && break
+    done
+    CARTO_CANBUS=""
+    echo ""
+    echo "-------------------------------------------------------------"
+    echo "Flash complete! In your Klipper config, replace the probe's canbus_uuid: line with:"
+    echo "  serial: ${CARTO_SERIAL:-/dev/serial/by-id/<usb-Cartographer_...>}"
+    echo "Then save and restart Klipper."
+    echo "-------------------------------------------------------------"
+    _pause
+    show_thanks_and_optional_stats
+}
+
+# ----------------------------------------------------------------------------------------
+
+usage() {
+    cat <<EOF
+Usage: ${0##*/} [--update | --switch-to-can | --switch-to-usb | --dfu | --web | --help]
+
+  (no option)       ask what to do
+  --update          update the firmware on your Cartographer probe
+  --switch-to-can   convert a Cartographer V3 or V4 from USB to CAN
+  --switch-to-usb   convert a Cartographer V3 or V4 from CAN to USB
+  --dfu             recover a probe that is in DFU mode (uses dfu-util)
+  --web [options]   do the same from a browser: serves http://<this host>:4000
+                    (options are passed to web_flasher.py, e.g. --port 4001)
+EOF
+}
+
+main() {
+    local mode=""
+    case "${1:-}" in
+        "") ;;
+        --update | update) mode="update" ;;
+        --switch-to-can | --v4-switch | switch) mode="switch" ;;
+        --switch-to-usb) mode="tousb" ;;
+        --dfu | dfu) mode="dfu" ;;
+        --web | web)
+            shift
+            exec python3 "${_SCRIPT_DIR}/web_flasher.py" "$@"
+            ;;
+        -h | --help)
+            usage
+            return 0
+            ;;
+        *)
+            usage >&2
+            return 2
+            ;;
+    esac
+
+    show_welcome
+    if [[ -z "$mode" ]]; then
+        echo "  What would you like to do?"
+        echo "    1 - Update the firmware on my probe (default)"
+        echo "    2 - Switch my probe from USB to CAN"
+        echo "    3 - Switch my probe from CAN to USB"
+        echo "    4 - Recover a probe that is in DFU mode"
+        _ask "  Enter choice [1]: "
+        case "$REPLY" in
+            2) mode="switch" ;;
+            3) mode="tousb" ;;
+            4) mode="dfu" ;;
+            *) mode="update" ;;
+        esac
+    else
+        _pause
+    fi
+
+    if [[ "$mode" == switch ]]; then
+        switch_to_can
+    elif [[ "$mode" == tousb ]]; then
+        switch_to_usb
+    elif [[ "$mode" == dfu ]]; then
+        run_dfu_flash
+    else
+        run_update
+    fi
 }
 
 main "$@"

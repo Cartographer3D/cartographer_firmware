@@ -1,0 +1,871 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cartographer 3D firmware flasher</title>
+<link rel="icon" href="/resources/icon.png">
+<style>
+  /* Matches the "Cartographer 3D firmware flasher" design canvas. No web fonts are loaded
+     (printers are often offline); Inter is used when the viewing computer has it. */
+  :root {
+    --bg: #0f1218; --bar: #131720; --card: #181c24; --well: #141820; --term: #0b0e13;
+    --line: #2a303b; --line-soft: #232934; --line-strong: #343c4a;
+    --text: #e8ebf0; --text-2: #c9d0db; --muted: #9aa3b2;
+    --accent: #5b9dff; --accent-ink: #0b1220; --accent-soft: #1c2a44; --accent-text: #7fb2ff;
+    --ok: #4cc38a; --ok-soft: #17251f; --ok-line: #25503b; --ok-text: #7fe0ae;
+    --warn: #f5b74e; --warn-soft: #2c2413; --warn-line: #5c4a1c; --warn-text: #f5d48a;
+    --bad-soft: #2d1a1b; --bad-line: #6b2f31; --bad-text: #ffb4b0;
+    --violet-soft: #2b2440; --violet-text: #b9a2ff;
+    --sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); color: var(--text); font: 16px/1.5 var(--sans); }
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; }
+  a { color: var(--accent-text); }
+
+  header.top { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+               padding: 14px clamp(16px, 4vw, 32px); border-bottom: 1px solid var(--line-soft); background: var(--bar); }
+  .brand { display: flex; align-items: center; gap: 16px; }
+  .brand img { height: 52px; width: auto; display: block; }
+  .brand i { width: 1px; height: 28px; background: #2c3441; }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text-2); }
+  .top-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .pill { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; font-size: 13px; font-weight: 500;
+          background: var(--well); color: var(--muted); border: 1px solid var(--line-soft); }
+  .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #5a6474; }
+  .pill.ok { background: var(--ok-soft); color: var(--ok-text); border-color: transparent; } .pill.ok::before { background: var(--ok); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn-text); border-color: transparent; } .pill.warn::before { background: var(--warn); }
+
+  main { flex: 1; width: 100%; max-width: 960px; margin: 0 auto; padding: 36px clamp(16px, 4vw, 32px) 56px; }
+  main.home { padding-top: 72px; }
+  #stage { display: flex; flex-direction: column; gap: 24px; }
+
+  [hidden] { display: none !important; }  /* the attribute must win over display: flex / grid below */
+  ol.steps { list-style: none; margin: 0 0 28px; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; font-size: 14px; font-weight: 500; }
+  ol.steps li { display: flex; align-items: center; gap: 8px; padding: 8px 14px 8px 8px; border-radius: 999px; background: #171b23; color: var(--muted); }
+  ol.steps li b { width: 24px; height: 24px; border-radius: 50%; background: #262c37; display: grid; place-items: center; font-size: 13px; font-weight: 700; }
+  ol.steps li.done { background: var(--ok-soft); color: var(--ok-text); } ol.steps li.done b { background: var(--ok); color: #0b1a12; }
+  ol.steps li.now { background: var(--accent-soft); color: var(--text); } ol.steps li.now b { background: var(--accent); color: var(--accent-ink); }
+
+  .head { display: flex; flex-direction: column; gap: 8px; }
+  h2 { margin: 0; font-size: 32px; line-height: 1.2; font-weight: 700; letter-spacing: -.02em; outline: none; }
+  main.home h2 { font-size: 40px; line-height: 1.15; }
+  h3 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -.01em; }
+  h4 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text-2); }
+  p { margin: 0; max-width: 70ch; }
+  .lede { color: var(--muted); font-size: 16px; } main.home .lede { font-size: 17px; max-width: 60ch; }
+  .muted { color: var(--muted); } .small { font-size: 13px; }
+  code, .mono { font-family: var(--mono); font-size: .9em; }
+  code { background: #232936; padding: 1px 6px; border-radius: 6px; }
+
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 26px 28px; display: flex; flex-direction: column; gap: 16px; }
+  .card.well { background: var(--well); border-color: var(--line-soft); }
+  .split { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; }
+  .split > .card:first-child { flex: 999 1 480px; min-width: 0; gap: 24px; }
+  .split > aside.card { flex: 1 1 260px; min-width: 0; padding: 22px; }
+  .group { display: flex; flex-direction: column; gap: 10px; }
+
+  .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 20px; }
+  button.choice { text-align: left; font: inherit; color: inherit; cursor: pointer; background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+                  padding: 28px; display: flex; flex-direction: column; gap: 18px; min-height: 240px; transition: border-color .15s, background .15s; }
+  button.choice:hover { border-color: var(--accent); background: #1b2029; }
+  .choice .ico { width: 48px; height: 48px; border-radius: 12px; background: var(--accent-soft); color: var(--accent-text); display: grid; place-items: center; }
+  .choice .ico.v { background: var(--violet-soft); color: var(--violet-text); }
+  .choice strong { display: block; font-size: 21px; font-weight: 600; letter-spacing: -.01em; margin-bottom: 6px; }
+  .choice .desc { font-size: 15px; color: var(--muted); }
+  .choice .cta { margin-top: auto; align-self: flex-start; padding: 10px 18px; border-radius: 10px; background: var(--accent); color: var(--accent-ink); font-size: 15px; font-weight: 600; }
+  .choice .cta.alt { background: #232936; border: 1px solid var(--line-strong); color: var(--text); }
+
+  dl.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px 24px; margin: 0; font-size: 15px; }
+  dl.facts dt { color: var(--muted); } dl.facts dd { margin: 0; overflow-wrap: anywhere; }
+  dl.tiles { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; font-family: var(--mono); font-size: 13px; }
+  dl.tiles div { padding: 12px 14px; border-radius: 10px; background: var(--well); border: 1px solid var(--line-soft); }
+  dl.tiles dt { color: var(--muted); } dl.tiles dd { margin: 4px 0 0; font-size: 14px; overflow-wrap: anywhere; }
+  pre.cmd { font-family: var(--mono); font-size: 13px; line-height: 1.6; background: var(--term); border: 1px solid var(--line-soft); border-radius: 10px; padding: 14px 16px;
+            white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; color: #b6bfcc; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; font-family: var(--mono); font-size: 14px; }
+  .chips button { font: inherit; cursor: pointer; min-height: 44px; padding: 8px 16px; border-radius: 10px; background: var(--well); border: 1.5px solid var(--line);
+                  color: var(--text-2); display: flex; align-items: center; gap: 8px; }
+  .chips button:hover { border-color: var(--line-strong); }
+  .chips button[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
+  .chips small { font-family: var(--sans); font-size: 12px; font-weight: 500; color: var(--muted); }
+  .chips small.new { color: var(--accent-text); font-weight: 600; }
+  .opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  label.opt { cursor: pointer; display: flex; flex-direction: column; gap: 6px; padding: 16px; border-radius: 12px; background: var(--well); border: 1.5px solid var(--line); }
+  label.opt:has(input:checked) { background: var(--accent-soft); border-color: var(--accent); }
+  label.opt > span:first-child { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; }
+  label.opt small { font-size: 14px; color: var(--muted); } label.opt:has(input:checked) small { color: #b6bfcc; }
+  input[type=radio], input[type=checkbox] { accent-color: var(--accent); width: 18px; height: 18px; margin: 0; flex: none; }
+  input[type=text] { font-family: var(--mono); font-size: 15px; color: var(--text); background: var(--bg); border: 1.5px solid var(--line-strong); border-radius: 10px;
+                     padding: 0 14px; height: 44px; width: 100%; max-width: 220px; }
+  label.check { display: flex; align-items: center; gap: 12px; font-size: 15px; cursor: pointer; min-height: 44px; }
+  .jump { display: flex; align-items: center; gap: 12px; font-family: var(--mono); }
+  .jump .from { font-size: 20px; color: var(--muted); } .jump .to { font-size: 26px; font-weight: 500; }
+
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; }
+  button.btn { font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; min-height: 46px; padding: 0 20px; border-radius: 10px; border: 1px solid transparent;
+               background: var(--accent); color: var(--accent-ink); }
+  button.btn:hover { filter: brightness(1.08); }
+  button.btn.quiet { background: transparent; border-color: var(--line-strong); color: var(--text); }
+  button.btn.caution { background: var(--warn); color: #201500; }
+  button.btn.sm { min-height: 44px; font-size: 14px; font-weight: 500; padding: 0 14px; color: var(--text-2); }
+  button.btn.xs { min-height: 32px; font-size: 13px; font-weight: 500; padding: 0 12px; border-radius: 8px; color: var(--text-2); border-color: var(--line); }
+  button.btn.wide { width: 100%; }
+  button.btn:disabled { opacity: .4; cursor: not-allowed; filter: none; }
+  :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+
+  .note { display: flex; gap: 14px; align-items: flex-start; padding: 16px 18px; border-radius: 12px; font-size: 15px; background: var(--accent-soft); border: 1px solid #2c4470; color: #cfe0ff; }
+  .note svg { flex: none; margin-top: 1px; }
+  .note > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .note strong { font-weight: 600; color: #fff; }
+  .note.warn { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn-text); } .note.warn strong { color: #ffe3a3; }
+  .note.bad { background: var(--bad-soft); border-color: var(--bad-line); color: var(--bad-text); }
+  .note.good { background: var(--ok-soft); border-color: var(--ok-line); color: #a9d9c1; }
+  .banner { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; background: var(--ok-soft); border: 1px solid var(--ok-line); border-radius: 16px; padding: 26px 28px; }
+  .banner .tick { width: 56px; height: 56px; border-radius: 50%; background: var(--ok); color: #0b1a12; display: grid; place-items: center; flex: none; }
+  .banner h2 { font-size: 28px; } .banner p { color: #a9d9c1; font-size: 15px; margin-top: 4px; }
+  .banner > div { flex: 1 1 320px; }
+
+  .jobhead { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .jobhead h2 { font-size: 28px; } .jobhead p { color: var(--muted); font-size: 15px; margin-top: 6px; }
+  .pct { font-family: var(--mono); font-size: 34px; font-weight: 500; color: var(--accent-text); line-height: 1; }
+  .bar { height: 10px; border-radius: 999px; background: #232936; overflow: hidden; }
+  .bar > div { height: 100%; width: 0; border-radius: 999px; background: var(--accent); transition: width .4s ease; }
+  .bar.busy > div { width: 30%; animation: slide 1.4s ease-in-out infinite; }
+  .bar.done > div { width: 100%; background: var(--ok); } .bar.failed > div { width: 100%; background: #e5645f; }
+  @keyframes slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
+  .cmdbox { position: relative; } .cmdbox pre.cmd { padding-right: 60px; }
+  .cmdbox button { position: absolute; top: 8px; right: 8px; width: 36px; height: 36px; display: grid; place-items: center; cursor: pointer;
+    color: var(--text-2); background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+  .cmdbox button:hover { color: var(--text); border-color: var(--accent); } .cmdbox button.copied { color: var(--ok-text); border-color: var(--ok); }
+  .cmdbox button svg { width: 18px; height: 18px; }
+  .term { background: var(--term); border: 1px solid var(--line-soft); border-radius: 16px; overflow: hidden; }
+  .term > div { display: flex; align-items: center; justify-content: space-between; padding: 10px 18px; border-bottom: 1px solid #1d222c; font-size: 13px; font-weight: 600; color: var(--muted); }
+  .term pre { margin: 0; padding: 18px; height: 300px; overflow: auto; font-family: var(--mono); font-size: 13px; line-height: 1.6; color: #b6bfcc; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .status { display: flex; align-items: center; gap: 12px; font-weight: 500; color: var(--text-2); }
+  .spin { width: 18px; height: 18px; border-radius: 50%; border: 2.5px solid #33507f; border-top-color: var(--accent-text); animation: spin .9s linear infinite; flex: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spin, .bar.busy > div { animation: none; } .bar.busy > div { width: 100%; opacity: .35; } }
+
+  label.opt img, img.probe.small { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain; background: #fff; border-radius: 8px; margin-top: 8px; }
+  img.probe.small { width: min(100%, 260px); margin-top: 16px; }
+  img.probe { display: block; width: min(100%, 320px); border-radius: 12px; background: #fff; }
+  ol.plain { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 6px; max-width: 66ch; }
+  footer { padding: 18px clamp(16px, 4vw, 32px); border-top: 1px solid #1d222c; font-size: 13px; color: #8a93a3; }
+
+  @media (max-width: 600px) {
+    h2, main.home h2 { font-size: 28px; } main.home { padding-top: 36px; }
+    .brand img { height: 40px; } .card { padding: 20px; }
+    dl.facts { grid-template-columns: minmax(0, 1fr); gap: 2px; } dl.facts dd { margin-bottom: 10px; }
+    ol.steps li:not(.now) span { display: none; } ol.steps li:not(.now) { padding-right: 8px; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="/resources/logo-white.png" alt="Cartographer 3D" width="448" height="225">
+    <i></i>
+    <h1>Firmware flasher</h1>
+  </div>
+  <div class="top-right">
+    <span class="pill" id="pill">Checking printer…</span>
+    <button class="btn quiet sm" id="home" hidden>Start over</button>
+  </div>
+</header>
+
+<main id="main" class="home">
+  <ol class="steps" id="steps" aria-label="Progress" hidden></ol>
+  <div id="stage" aria-live="polite"></div>
+</main>
+<footer>Runs on your printer. Stop it with Ctrl+C in the terminal that started it.</footer>
+
+<script>
+"use strict";
+const $ = (sel, el = document) => el.querySelector(sel);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const stage = $("#stage");
+const svg = d => `<svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const ICON = {
+  down: svg('<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 20h16"/>'),
+  swap: svg('<path d="M4 8h13"/><path d="m14 4 4 4-4 4"/><path d="M20 16H7"/><path d="m10 12-4 4 4 4"/>'),
+  warn: svg('<path d="M12 3 2.5 20h19L12 3z"/><path d="M12 10v4"/><path d="M12 17.2v.3"/>'),
+  info: svg('<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.6v.3"/>'),
+  tick: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
+  chip: svg('<rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4"/>'),
+  copy: svg('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>'),
+  arrow: svg('<path d="M5 12h14"/><path d="m13 6 6 6-6 6"/>'),
+};
+
+const FLOWS = {
+  update: ["Find your probe", "Choose firmware", "Check and flash", "Restart and finish"],
+  dfu: ["Find the device", "Choose firmware", "Check and flash", "Finish"],
+  tousb: ["Find your probe", "Choose firmware", "Replace the bootloader", "Move to USB", "Flash and finish"],
+  switch: ["Confirm your probe", "Choose firmware", "Replace the bootloader", "Rewire for CAN", "Flash and finish"],
+};
+// S.link = what gets flashed: {probe, protocol, can_speed, uuid, identifier}
+let S = {};
+const isSwitch = () => S.flow === "switch" || S.flow === "tousb";
+const baud = n => Number(n).toLocaleString("en");
+// Radio cards for "V3 or V4?", each with a photo of the probe
+const probeOpts = cur => `<div class="opts">${["v3", "v4"].map(v => `<label class="opt"><span><input type="radio" name="probe" value="${v}"${cur === v ? " checked" : ""}>Cartographer ${v.toUpperCase()}</span><img src="/resources/${v}.webp" alt="Photo of a Cartographer ${v.toUpperCase()} probe" loading="lazy"></label>`).join("")}</div>`;
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {
+    method: "POST", body: JSON.stringify(body),
+    headers: { "Content-Type": "application/json", "X-Carto-Flasher": "1" },
+  };
+  let res, data = {};
+  try { res = await fetch(path, opt); } catch (e) { throw new Error("The flasher on your printer did not answer. Is it still running?"); }
+  try { data = await res.json(); } catch (e) { /* empty body */ }
+  if (!res.ok) { const err = new Error(data.error || ("Request failed (" + res.status + ")")); err.code = data.code; throw err; }
+  return data;
+}
+
+function show(html, step) {
+  stage.innerHTML = html;
+  const flow = FLOWS[S.flow];
+  $("#main").classList.toggle("home", !flow);
+  $("#steps").hidden = !flow;
+  $("#home").hidden = !flow;
+  if (flow) {
+    $("#steps").innerHTML = flow.map((name, i) =>
+      `<li class="${i < step ? "done" : i === step ? "now" : ""}"${i === step ? ' aria-current="step"' : ""}><b>${i < step ? "✓" : i + 1}</b><span>${esc(name)}</span></li>`).join("");
+  }
+  window.scrollTo({ top: 0 });
+  const h = $("h2", stage); if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); }
+}
+const head = (title, lede) => `<div class="head"><h2>${title}</h2>${lede ? `<p class="lede">${lede}</p>` : ""}</div>`;
+const busy = text => `<div class="status"><span class="spin"></span>${esc(text)}</div>`;
+const note = (kind, html) => `<div class="note ${kind}">${kind === "good" ? ICON.tick : kind === "" ? ICON.info : ICON.warn}<div>${html}</div></div>`;
+const failBox = (e, retry) => note("bad", `<span>${esc(e.message)}</span>`) + (retry ? `<div class="actions"><button class="btn" id="retry">Try again</button></div>` : "");
+// A command or config line in its own box, with a button that copies it
+const cmd = text => `<div class="cmdbox"><pre class="cmd">${esc(text)}</pre><button type="button" class="copycmd" aria-label="Copy to clipboard" title="Copy to clipboard">${ICON.copy}</button></div>`;
+// navigator.clipboard only exists on https or localhost; this page is usually opened over plain http
+async function copyText(text) {
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch (e) { /* fall through */ }
+  const t = document.createElement("textarea");
+  t.value = text; t.setAttribute("readonly", ""); t.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+  document.body.appendChild(t); t.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) { /* not allowed */ }
+  t.remove();
+  return ok;
+}
+stage.addEventListener("click", async e => {
+  const b = e.target.closest("button.copycmd");
+  if (!b) return;
+  const ok = await copyText(b.previousElementSibling.textContent);
+  b.innerHTML = ok ? ICON.tick : ICON.copy; b.classList.toggle("copied", ok);
+  b.setAttribute("aria-label", ok ? "Copied" : "Could not copy; select the text instead"); b.title = b.getAttribute("aria-label");
+  setTimeout(() => { b.innerHTML = ICON.copy; b.classList.remove("copied"); b.setAttribute("aria-label", "Copy to clipboard"); b.title = "Copy to clipboard"; }, 2000);
+});
+const on = (sel, fn) => { const el = $(sel, stage); if (el) el.addEventListener("click", fn); };
+
+async function refreshPill() {
+  const pill = $("#pill");
+  let p;
+  try { p = await api("/api/printer"); } catch (e) { pill.className = "pill"; pill.textContent = "Flasher not answering"; return; }
+  pill.className = "pill " + (!p.reachable ? "" : p.printing ? "warn" : "ok");
+  pill.textContent = !p.reachable ? "Moonraker not reachable" : p.printing ? "Print in progress" : "Printer connected, " + (p.state || "idle");
+  return p;
+}
+setInterval(refreshPill, 15000);
+
+/* ---------------------------------------------------------------- home */
+function home() {
+  S = {};
+  show(`
+    ${head("What would you like to do?", "Flash your Cartographer probe straight from the browser. You confirm every step before anything is written to the probe.")}
+    <div class="choices">
+      <button class="choice" id="go-update"><span class="ico">${ICON.down}</span>
+        <span><strong>Update probe firmware</strong><span class="desc">Finds the probe in your Klipper config and flashes the version you pick, newer or older.</span></span>
+        <span class="cta">Start update</span></button>
+      <button class="choice" id="go-switch"><span class="ico v">${ICON.swap}</span>
+        <span><strong>Switch from USB to CAN</strong><span class="desc">For a V3 or V4 plugged in by USB. Replaces its bootloader, then flashes CAN firmware once you have rewired it.</span></span>
+        <span class="cta alt">Start switch</span></button>
+      <button class="choice" id="go-tousb"><span class="ico v">${ICON.swap}</span>
+        <span><strong>Switch from CAN to USB</strong><span class="desc">For a V3 or V4 on the CAN bus. Replaces its bootloader over CAN, then flashes USB firmware once you have plugged it in.</span></span>
+        <span class="cta alt">Start switch</span></button>
+      <button class="choice" id="go-dfu"><span class="ico v">${ICON.chip}</span>
+        <span><strong>Recover a probe in DFU mode</strong><span class="desc">For a probe that no longer shows up after a failed or wrong flash. Rewrites the bootloader and firmware over USB.</span></span>
+        <span class="cta alt">Start recovery</span></button>
+    </div>`);
+  on("#go-dfu", dfuStep);
+  on("#go-tousb", () => { S.flow = "tousb"; toUsbStart(); });
+  on("#go-update", () => { S.flow = "update"; detectStep(); });
+  on("#go-switch", () => { S.flow = "switch"; switchConfirm(); });
+  refreshPill();
+}
+$("#home").addEventListener("click", home);
+
+/* ---------------------------------------------------------------- update: detect */
+async function detectStep() {
+  show(`${head("Finding your probe")}<div class="card">${busy("Reading the Klipper config and asking Moonraker…")}</div>`, 0);
+  let d;
+  try { d = await api("/api/detect"); }
+  catch (e) { show(`${head("Finding your probe")}${failBox(e, true)}`, 0); return on("#retry", detectStep); }
+  if (S.flow !== "update") return;
+  S.det = d;
+  S.link = { probe: d.probe, protocol: d.protocol, can_speed: d.can_speed, uuid: d.canbus_uuid,
+             identifier: d.protocol === "CAN" ? d.canbus_uuid : d.device_name };
+  S.current = d.current_fw;
+
+  const known = d.probe !== "unknown" && d.protocol !== "unknown";
+  const how = { api_usb: "confirmed by the Cartographer3D API from its USB name", api_uuid: "confirmed by the Cartographer3D API from its CAN UUID",
+                moonraker: "Moonraker reports an STM32G431 processor", usb_name: "from the processor named in its USB device name" }[d.via] || (d.probe === "v3" ? "Moonraker reports an STM32F042 processor" : "");
+  const usb = { by_id: "Cartographer found", katapult: "Probe found in the Katapult bootloader" }[d.usb_scan] || "No Cartographer or Katapult device";
+  const link = d.protocol === "CAN" ? `CAN at ${esc(d.can_speed)} baud${d.can_speed_assumed ? " (assumed: Moonraker did not report the bus speed)" : ""}` : esc(d.protocol);
+  show(`
+    ${head(known ? "Found a Cartographer " + esc(d.probe.toUpperCase()) : "Your probe could not be identified",
+           known ? "Check these details match your printer before going on." : "Nothing will be flashed until the probe type and its connection are known.")}
+    ${known ? "" : note("warn", `<span>Check that your Klipper config has an <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section with a <code>serial</code> or <code>canbus_uuid</code>, that Klipper has started at least once with it, and that Moonraker is running.</span>`)}
+    ${d.usb_scanned && d.usb_scan ? note("warn", `<span>Nothing in klippy.log or the Klipper config names a probe, so this one was found by looking at the USB devices plugged in${d.usb_scan === "katapult" ? ". It is sitting in the Katapult bootloader and can be flashed from there" : ""}. Check it is the probe you mean to flash.</span>`) : ""}
+    ${d.dfu ? note("warn", `<span>A device in DFU mode is connected (<span class="mono">${esc(d.dfu)}</span>). If that is your probe, it cannot take a normal update, but it can be recovered from here.</span>`) : ""}
+    <div class="card"><dl class="facts">
+      <dt>Probe</dt><dd>${d.probe === "unknown" ? "Unknown" : esc(d.probe.toUpperCase()) + (how ? `<span class="muted">, ${esc(how)}</span>` : "")}</dd>
+      <dt>Connection</dt><dd>${d.protocol === "unknown" ? "Unknown" : link}</dd>
+      ${d.canbus_uuid ? `<dt>CAN UUID</dt><dd class="mono">${esc(d.canbus_uuid)}</dd>` : ""}
+      ${d.serial ? `<dt>Serial port</dt><dd class="mono">${esc(d.serial)}</dd>` : ""}
+      <dt>Running firmware</dt><dd class="mono">${esc(d.current_fw || "Not reported")}</dd>
+      <dt>Klipper plugin</dt><dd>${d.plugin.raw ? `cartographer3d-plugin <span class="mono">${esc(d.plugin.raw)}</span>` : "cartographer3d-plugin not found"}</dd>
+      <dt>Config section</dt><dd class="mono">${d.section_files.length ? esc(d.section_files[0]) + (d.section_files.length > 1 ? ` (+${d.section_files.length - 1} more)` : "") : "Not found"}</dd>
+      ${d.usb_scanned ? `<dt>USB devices</dt><dd>${usb}</dd><dt>DFU mode</dt><dd>${d.dfu ? "Device connected (0483:df11)" : "No device in DFU mode"}</dd>` : ""}
+      <dt>Moonraker</dt><dd>${d.moonraker ? "Reachable" : "Not reachable"}</dd>
+    </dl></div>
+    <div class="actions">
+      ${known ? `<button class="btn" id="next">Choose firmware</button>` : ""}
+      ${d.dfu ? `<button class="btn${known ? " quiet" : ""}" id="dfu">Recover the device in DFU mode</button>` : ""}
+      <button class="btn quiet" id="retry">Look again</button>
+    </div>`, 0);
+  on("#dfu", dfuStep);
+  on("#next", () => firmwareStep(1));
+  on("#retry", detectStep);
+}
+
+/* ---------------------------------------------------------------- shared: choose firmware */
+async function firmwareStep(step) {
+  const L = S.link, title = "Choose firmware";
+  show(`${head(title)}<div class="card">${busy("Reading the firmware list…")}</div>`, step);
+  let data;
+  try { data = await api(`/api/firmware?probe=${L.probe}&protocol=${L.protocol}&can_speed=${L.can_speed || ""}${S.flow === "dfu" ? "&process=dfu" : ""}`); }
+  catch (e) { show(`${head(title)}${failBox(e, true)}`, step); return on("#retry", () => firmwareStep(step)); }
+  const versions = data.versions;
+  const what = `Cartographer ${esc(L.probe.toUpperCase())} on ${esc(L.protocol)}${L.can_speed ? " at " + Number(L.can_speed).toLocaleString("en") + " baud" : ""}`;
+  if (!versions.length) {
+    return show(`${head(title)}${note("warn", `<span>firmware_list.csv has no firmware for a ${what}.</span>`)}`, step);
+  }
+  S.sel = S.sel || { version: versions[0].version, kind: "full", iface: "can0" };
+  if (!versions.some(v => v.version === S.sel.version)) S.sel.version = versions[0].version;
+  const blurb = { full: "Best for most Raspberry Pi and PC hosts.", lite: "For slower hosts: Pi 2 class boards, Creality K1 or Qidi, where Full can overload the bus or CPU." };
+  const speed = Number(L.can_speed) >= 1e6 ? Number(L.can_speed) / 1e6 + "M" : Number(L.can_speed) / 1e3 + "K";
+  const keep = () => { const i = $("#iface", stage); if (i) S.sel.iface = (i.value.trim().toLowerCase().replace(/^(\d+)$/, "can$1")) || "can0"; };
+
+  const draw = () => {
+    const v = versions.find(x => x.version === S.sel.version);
+    const kinds = Object.keys(v.builds);
+    if (!kinds.includes(S.sel.kind)) S.sel.kind = kinds.includes("full") ? "full" : kinds[0];
+    const plugin = !v.min_plugin ? `<dd>${esc(data.plugin.raw || "Not found")}</dd>`
+      : v.plugin_met ? `<dd style="color:var(--ok-text)">${esc(data.plugin.raw)}, meets ${esc(v.min_plugin)}</dd>`
+      : `<dd style="color:var(--warn-text)">${esc(data.plugin.raw || "none")}, needs ${esc(v.min_plugin)}</dd>`;
+    show(`
+      ${head(title, `For your ${what}${S.current ? ". It is running " + esc(S.current) + " now" : ""}.`)}
+      <div class="split">
+        <section class="card">
+          <div class="group"><h4>Version</h4>
+            <div class="chips">${versions.map((x, i) => `<button data-v="${esc(x.version)}" aria-pressed="${x.version === v.version}">${esc(x.version)}${i === 0 ? '<small class="new">Newest</small>' : ""}${x.version === S.current ? "<small>Running now</small>" : ""}</button>`).join("")}</div>
+          </div>
+          <div class="group"><h4>Build</h4>
+            <div class="opts">${kinds.map(k => `<label class="opt"><span><input type="radio" name="kind" value="${k}"${k === S.sel.kind ? " checked" : ""}>${k === "full" ? "Full" : "Lite"}</span><small>${blurb[k]}</small></label>`).join("")}</div>
+            ${kinds.length === 1 ? `<p class="muted small">Only a ${kinds[0] === "full" ? "Full" : "Lite"} build exists for this version and connection.</p>` : ""}
+          </div>
+          ${L.protocol === "CAN" && S.flow !== "dfu" ? `<div class="group"><label for="iface"><h4>CAN interface</h4></label>
+            <input type="text" id="iface" value="${esc(S.sel.iface)}" spellcheck="false" autocomplete="off">
+            <span class="muted small">Usually can0. Use can1 or can2 if your adapter shows up that way.</span></div>` : ""}
+        </section>
+        <aside class="card well">
+          <h4>Your selection</h4>
+          <div class="jump"><span class="from">${esc(S.current || "?")}</span><span style="color:var(--accent)">${ICON.arrow}</span><span class="to">${esc(v.version)}</span></div>
+          <dl class="facts" style="font-size:14px;gap:8px 16px">
+            <dt>Build</dt><dd id="sum-kind">${S.sel.kind === "lite" ? "Lite" : "Full"}</dd>
+            <dt>Link</dt><dd>${L.protocol === "CAN" ? "CAN, " + speed : "USB"}</dd>
+            <dt>Plugin</dt>${plugin}
+          </dl>
+          <div class="mono small muted" id="sum-file" style="overflow-wrap:anywhere;padding-top:14px;border-top:1px solid var(--line-soft)">${esc(v.files[S.sel.kind])}</div>
+          ${v.plugin_ok ? "" : `<button class="btn caution wide" id="upgrade">Upgrade the plugin</button>`}
+          <button class="btn wide" id="next"${v.plugin_ok ? "" : " disabled"}>Review</button>
+        </aside>
+      </div>
+      ${v.plugin_ok ? "" : note("warn", `<span>Firmware ${esc(v.version)} needs cartographer3d-plugin ${esc(v.min_plugin)} or newer. Upgrade the plugin to continue, or pick an older version.</span>`)}`, step);
+    stage.querySelectorAll(".chips button").forEach(b => b.addEventListener("click", () => { keep(); S.sel.version = b.dataset.v; draw(); }));
+    stage.querySelectorAll("input[name=kind]").forEach(r => r.addEventListener("change", e => {
+      S.sel.kind = e.target.value; $("#sum-kind", stage).textContent = S.sel.kind === "lite" ? "Lite" : "Full"; $("#sum-file", stage).textContent = v.files[S.sel.kind]; }));
+    on("#upgrade", () => { keep(); runJob({ action: "plugin_upgrade" }, step, "Upgrading the Klipper plugin", "Back to firmware", () => firmwareStep(step)); });
+    on("#next", () => { keep(); S.sel.file = v.files[S.sel.kind]; S.sel.path = v.builds[S.sel.kind]; reviewStep(step + 1); });
+  };
+  draw();
+}
+
+/* ---------------------------------------------------------------- shared: review */
+async function reviewStep(step) {
+  const L = S.link, sw = isSwitch(), tousb = S.flow === "tousb", dfu = S.flow === "dfu";
+  const printer = (await refreshPill()) || { printing: false };
+  show(`
+    ${head(sw ? "Check, then replace the bootloader" : "Check, then flash",
+           sw ? `This is the point of no easy return: after it, the probe stops answering on ${tousb ? "CAN" : "USB"}.`
+              : dfu ? "Nothing has been written yet. This replaces everything on the device, including its bootloader." : "Nothing has been written to the probe yet.")}
+    ${printer.printing ? note("warn", `<strong>A print is in progress.</strong><span>Flashing the probe now would ruin it, so flashing is blocked until the print has finished.</span>`) : ""}
+    <div class="card">
+      <div class="jump"><span class="from">${esc(S.current || "?")}</span><span style="color:var(--accent)">${ICON.arrow}</span><span class="to">${esc(S.sel.version)}</span></div>
+      <dl class="facts">
+        <dt>Probe</dt><dd>Cartographer ${esc(L.probe.toUpperCase())}</dd>
+        <dt>Build</dt><dd>${S.sel.kind === "lite" ? "Lite" : "Full"}</dd>
+        <dt>File</dt><dd class="mono">${esc(S.sel.file)}</dd>
+        <dt>Connection</dt><dd>${L.protocol === "CAN" ? `CAN at ${esc(L.can_speed)} baud${dfu ? "" : ` on <span class="mono">${esc(S.sel.iface)}</span>`}` : "USB"}${sw ? " (after the switch)" : dfu ? " (once flashed)" : ""}</dd>
+        ${dfu ? `<dt>Device</dt><dd class="mono">${esc(S.dfuDevice)}</dd><dt>Method</dt><dd>dfu-util, combined Katapult + Cartographer image</dd>` : ""}
+        ${L.uuid ? `<dt>CAN UUID</dt><dd class="mono">${esc(L.uuid)}</dd>` : ""}
+        ${tousb ? `<dt>On CAN now</dt><dd><span class="mono">${esc(S.sw.uuid)}</span> on <span class="mono">${esc(S.sw.iface)}</span></dd>` : ""}
+      </dl>
+    </div>
+    ${tousb ? note("warn", `<span>Klipper will lose its connection to the probe as soon as the bootloader is replaced, and stays that way until the switch is finished and your config is updated.</span>`) : ""}
+    ${dfu ? note("", `<strong>If something goes wrong</strong><span>Put the probe back in DFU mode and run the recovery again. DFU mode is built into the processor and cannot be overwritten.</span>`)
+          : note("", `<strong>If something goes wrong</strong><span>A probe with the wrong firmware can almost always be recovered by putting it in DFU mode and flashing the correct file. Entering DFU can take several attempts and needs a USB cable between this host and the probe.</span>`)}
+    <label class="check"><input type="checkbox" id="ack">I have read the details above and they match my printer.</label>
+    <div class="actions">
+      <button class="btn" id="go" disabled>${sw ? "Replace the bootloader" : "Flash firmware"}</button>
+      <button class="btn quiet" id="back">Back</button>
+    </div>`, step);
+  $("#ack", stage).addEventListener("change", e => { $("#go", stage).disabled = !e.target.checked || printer.printing; });
+  on("#back", () => firmwareStep(step - 1));
+  on("#go", () => sw ? deployerStep() : dfu ? dfuFlashStep() : flashStep(false));
+}
+
+/* ---------------------------------------------------------------- shared: job with live log */
+// Starts a job and follows it. onDone runs when the user continues after success.
+async function runJob(params, step, title, doneLabel, onDone, onFail) {
+  show(`
+    <section class="card">
+      <div class="jobhead"><div><h2>${esc(title)}</h2><p id="sub">Keep this page open and the probe connected.</p></div><div class="pct" id="pct"></div></div>
+      <div class="bar busy" id="bar" role="progressbar" aria-label="Progress"><div></div></div>
+      <div id="after"></div>
+    </section>
+    <section class="term"><div><span>Tool output</span><button class="btn quiet xs" id="copy">Copy log</button></div><pre id="log" aria-label="Progress log"></pre></section>`, step);
+  const log = $("#log", stage), bar = $("#bar", stage), pct = $("#pct", stage), sub = $("#sub", stage), after = $("#after", stage);
+  on("#copy", async () => { $("#copy", stage).textContent = (await copyText(log.textContent)) ? "Copied" : "Could not copy"; });
+  const fail = e => {
+    bar.className = "bar failed"; pct.textContent = ""; sub.textContent = "It did not finish.";
+    after.innerHTML = `${note("bad", `<span>${esc(e.message)}</span>`)}<div class="actions" style="margin-top:14px"><button class="btn" id="again">Try again</button></div>`;
+    on("#again", () => runJob(params, step, title, doneLabel, onDone, onFail));
+    if (onFail) onFail(e, after);
+  };
+  try { await api("/api/job/start", params); } catch (e) { return fail(e); }
+  let offset = 0, text = "", misses = 0;
+  while (true) {
+    await new Promise(r => setTimeout(r, 600));
+    if (!log.isConnected) return;
+    let j;
+    try { j = await api("/api/job?offset=" + offset); misses = 0; }
+    catch (e) { if (++misses > 8) return fail(e); continue; }
+    if (j.lines.length) { text += j.lines.join("\n") + "\n"; offset = j.next; }
+    const stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
+    log.textContent = text + (j.partial || "");
+    if (stick) log.scrollTop = log.scrollHeight;
+    // Katapult draws a 40-character "[####" bar while it writes, and again while it verifies
+    const m = /\[(#+)$/.exec(j.partial || "");
+    const d = /\]\s+(\d+)%/.exec(j.partial || "");  // dfu-util: "Download [====    ]  36%"
+    if (m || d) {
+      const p = d ? Math.min(100, +d[1]) : Math.min(100, Math.round(100 * m[1].length / 40));
+      bar.className = "bar"; bar.firstElementChild.style.width = p + "%"; bar.setAttribute("aria-valuenow", p); pct.textContent = p + "%";
+    }
+    if (j.state === "failed") { const e = new Error(j.error || "It did not finish."); e.code = j.code; e.result = j.result || {}; return fail(e); }
+    if (j.state === "done") {
+      bar.className = "bar done"; pct.textContent = ""; sub.textContent = "Finished.";
+      after.innerHTML = `<div class="actions"><button class="btn" id="cont">${esc(doneLabel)}</button></div>`;
+      on("#cont", () => onDone(j));
+      return;
+    }
+  }
+}
+
+function flashStep(allowKatapult) {
+  const L = S.link, sw = isSwitch();
+  runJob({ action: "flash", probe: L.probe, protocol: L.protocol, can_speed: L.can_speed, version: S.sel.version, kind: S.sel.kind,
+           can_interface: S.sel.iface, uuid: L.uuid, allow_katapult: allowKatapult },
+    sw ? 4 : 2, "Flashing firmware " + S.sel.version, sw ? "Finish" : "Continue", finishStep,
+    (e, after) => {
+      if (e.code !== "katapult_only") return;
+      after.innerHTML = `${note("", `<span>${esc(e.message)} If that device is your probe (for example after an interrupted flash), you can flash it directly.</span>`)}
+        <div class="actions" style="margin-top:14px"><button class="btn caution" id="kat">Flash the device in Katapult</button></div>`;
+      on("#kat", () => flashStep(true));
+    });
+}
+
+/* ---------------------------------------------------------------- finish: restart + report */
+async function finishStep(job) {
+  const L = S.link, sw = isSwitch(), tousb = S.flow === "tousb", step = sw ? 4 : 3;
+  const dev = (job && job.result && job.result.device) || "";
+  if (tousb && dev) L.identifier = dev.split("/").pop();
+  const report = { protocol: L.protocol, probe_version: L.probe, identifier: L.identifier || L.uuid || "", firmware: S.sel.version,
+                   flavour: S.sel.kind === "lite" ? "Lite" : "Full", baudrate: L.protocol === "CAN" ? L.can_speed : "" };
+  show(`
+    <section class="banner"><span class="tick">${ICON.tick.replace('width="22" height="22"', 'width="28" height="28"')}</span>
+      <div><h2>Firmware ${esc(S.sel.version)} is on the probe</h2>
+      <p>${S.current ? "Updated from " + esc(S.current) + ", " : ""}${S.sel.kind === "lite" ? "Lite" : "Full"} build, over ${esc(L.protocol)}. ${sw ? "One change to your Klipper config is left." : "Klipper needs a firmware restart before it uses it."}</p></div>
+    </section>
+    ${tousb ? `<section class="card"><h3>Update your Klipper config</h3>
+        <p>In the probe's <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section, replace the <code>canbus_uuid:</code> line with:</p>
+        ${cmd("serial: " + (dev || "/dev/serial/by-id/<usb-Cartographer_...>"))}
+        <p class="muted">${dev ? "" : "The probe has not shown up on USB yet. Unplug it and plug it back in, then look in <code>/dev/serial/by-id/</code> for its name. "}Then save and restart Klipper from your printer's interface.</p></section>`
+      : sw ? `<section class="card"><h3>Update your Klipper config</h3>
+        <p>In the probe's <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section, replace the <code>serial:</code> line with:</p>
+        ${cmd("canbus_uuid: " + L.uuid)}<p class="muted">Then save and restart Klipper from your printer's interface.</p></section>`
+      : `<section class="card" id="restart"><h3>Restart Klipper firmware</h3>${busy("Checking whether the printer is busy…")}</section>`}
+    <section class="card" id="report">
+      <div class="group"><h3>Send an anonymous usage report?</h3>
+        <p class="muted">It shows us which firmware, connection and build are common, so support and testing go where they matter. This is everything that would be sent.</p></div>
+      <dl class="tiles">${Object.entries(report).filter(([, v]) => v).map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>
+      <p class="muted small">No Klipper config, printer name, location or account details. Used for totals only and never sold.</p>
+      ${report.identifier ? `<div class="actions"><button class="btn" id="send">Send report</button><button class="btn quiet" id="nosend">Don't send</button></div>`
+                          : `<p class="muted">No report is available because the probe's identifier is not known.</p>`}
+    </section>`, step);
+  const rep = $("#report", stage);
+  on("#nosend", () => { rep.innerHTML = `<h3>Usage report</h3><p class="muted">Report not sent.</p>`; });
+  on("#send", async () => {
+    $("#send", stage).disabled = true;
+    try { await api("/api/report", report); rep.innerHTML = `<h3>Usage report</h3>${note("good", "<span>Report sent. Thank you!</span>")}`; }
+    catch (e) { rep.insertAdjacentHTML("beforeend", failBox(e)); $("#send", stage).disabled = false; }
+  });
+  if (!sw) restartCard();
+}
+
+async function restartCard() {
+  const box = $("#restart", stage);
+  const p = (await refreshPill()) || { reachable: false };
+  if (!box || !box.isConnected) return;
+  const title = "<h3>Restart Klipper firmware</h3>";
+  if (!p.reachable) {
+    box.innerHTML = `${title}<p class="muted">Moonraker is not reachable from here. Run <code>FIRMWARE_RESTART</code> from your printer's console to start using the new firmware.</p>`;
+    return;
+  }
+  box.innerHTML = `${title}
+    ${p.printing
+      ? `${note("warn", `<strong>A print is in progress.</strong><span>A firmware restart will abort it. You can leave this and run FIRMWARE_RESTART from the console when the print has finished.</span>`)}
+         <label class="check"><input type="checkbox" id="abort" style="accent-color:var(--warn)">Abort my print and restart now.</label>`
+      : `<p class="muted">This sends <code>FIRMWARE_RESTART</code>. It stops anything the printer is doing, including a print in progress, so it only happens when you press the button.</p>`}
+    <div class="actions"><button class="btn caution" id="rst"${p.printing ? " disabled" : ""}>Restart Klipper firmware</button>
+      <button class="btn quiet" id="later">Not now</button></div>`;
+  const abort = $("#abort", box);
+  if (abort) abort.addEventListener("change", () => { $("#rst", box).disabled = !abort.checked; });
+  on("#later", () => { box.innerHTML = `${title}<p class="muted">Not restarted. Run <code>FIRMWARE_RESTART</code> from the console when you are ready.</p>`; });
+  on("#rst", async () => {
+    $("#rst", box).disabled = true;
+    try { await api("/api/restart", { abort_print: !!(abort && abort.checked) }); box.innerHTML = `${title}${note("good", "<span>Restart sent. Klipper is restarting.</span>")}`; }
+    catch (e) { if (e.code === "printing") return restartCard(); box.insertAdjacentHTML("beforeend", failBox(e)); $("#rst", box).disabled = false; }
+  });
+}
+
+/* ---------------------------------------------------------------- DFU recovery flow */
+async function dfuStep() {
+  S = { flow: "dfu" };
+  const title = "Looking for a device in DFU mode";
+  show(`${head(title)}<div class="card">${busy("Checking the USB devices on your printer…")}</div>`, 0);
+  let d;
+  try { d = await api("/api/dfu"); }
+  catch (e) { show(`${head(title)}${failBox(e, true)}`, 0); return on("#retry", dfuStep); }
+  if (S.flow !== "dfu") return;
+  const again = `<div class="actions"><button class="btn" id="retry">Look again</button></div>`;
+  if (!d.installed) {
+    show(`${head("dfu-util is not installed")}
+      ${note("bad", `<span>Recovering a probe in DFU mode needs <code>dfu-util</code>. Install it on the printer, then look again.</span>`)}
+      ${cmd("sudo apt install dfu-util")}${again}`, 0);
+    return on("#retry", dfuStep);
+  }
+  if (d.devices.length !== 1) {
+    show(`${head(d.devices.length ? "More than one device is in DFU mode" : "No device in DFU mode found")}
+      ${d.devices.length
+        ? note("warn", `<span>Unplug all but the probe so the right one is flashed.</span>`) + `<pre class="cmd">${esc(d.devices.join("\n"))}</pre>`
+        : note("warn", `<span>Put the probe in DFU mode and connect it to the printer with a USB cable. It shows up as USB device <code>0483:df11</code>.</span>`)}
+      ${again}`, 0);
+    return on("#retry", dfuStep);
+  }
+  S.dfuDevice = d.devices[0];
+  const pick = { probe: d.guess, link: 0 };
+  const draw = () => {
+    const links = pick.probe ? d.links[pick.probe] : [];
+    if (pick.link >= links.length) pick.link = 0;
+    const label = l => l.protocol === "USB" ? "USB" : `CAN at ${Number(l.can_speed).toLocaleString("en")} baud`;
+    show(`
+      ${head("Found a device in DFU mode", "DFU mode is the processor's built-in bootloader. Recovery rewrites the whole probe: Katapult bootloader and Cartographer firmware together.")}
+      ${note("warn", `<strong>Make sure this is your probe.</strong><span>Every STM32 board looks the same in DFU mode. Flashing a mainboard or toolhead board that happens to be in DFU mode would wipe it.</span>`)}
+      ${d.needs_root ? note("warn", `<span>dfu-util needs root to open this USB device and this page cannot ask for a password. You can still choose the image here; the last step gives you the command to run in a terminal, or use <code>./fw_update.sh --dfu</code>.</span>`) : ""}
+      <section class="card">
+        <dl class="facts">
+          <dt>Device</dt><dd class="mono">${esc(S.dfuDevice)}</dd>
+          <dt>Flash size</dt><dd>${d.flash_kb ? d.flash_kb + " KB" : "Could not be read"}</dd>
+          ${d.guess ? `<dt>Probe</dt><dd>Cartographer ${esc(d.guess.toUpperCase())}<span class="muted">, from the flash size</span></dd>` : ""}
+        </dl>
+        ${d.guess ? `<img class="probe small" src="/resources/${esc(d.guess)}.webp" alt="Photo of a Cartographer ${esc(d.guess.toUpperCase())} probe">` : ""}
+        ${d.guess ? "" : `<div class="group"><h4>Which probe is it?</h4>
+          ${probeOpts(pick.probe)}</div>`}
+        ${pick.probe ? `<div class="group"><h4>How will the probe be connected once it is flashed?</h4>
+          ${links.length ? `<div class="opts">${links.map((l, i) => `<label class="opt"><span><input type="radio" name="link" value="${i}"${i === pick.link ? " checked" : ""}>${label(l)}</span></label>`).join("")}</div>`
+                         : `<p class="muted">firmware_list.csv has no DFU image for this probe.</p>`}</div>` : ""}
+      </section>
+      <label class="check"><input type="checkbox" id="ack"${pick.ack ? " checked" : ""}>This device is my Cartographer probe.</label>
+      <div class="actions"><button class="btn" id="next" disabled>Choose firmware</button><button class="btn quiet" id="retry">Look again</button></div>`, 0);
+    const ready = () => { $("#next", stage).disabled = !(pick.ack && pick.probe && links.length); };
+    stage.querySelectorAll("input[name=probe]").forEach(r => r.addEventListener("change", e => { pick.probe = e.target.value; draw(); }));
+    stage.querySelectorAll("input[name=link]").forEach(r => r.addEventListener("change", e => { pick.link = +e.target.value; }));
+    $("#ack", stage).addEventListener("change", e => { pick.ack = e.target.checked; ready(); });
+    ready();
+    on("#retry", dfuStep);
+    on("#next", () => {
+      const l = links[pick.link];
+      S.link = { probe: pick.probe, protocol: l.protocol, can_speed: l.can_speed, uuid: "", identifier: "" };
+      S.current = "";
+      firmwareStep(1);
+    });
+  };
+  draw();
+}
+
+function dfuFlashStep() {
+  const L = S.link;
+  runJob({ action: "dfu", probe: L.probe, protocol: L.protocol, can_speed: L.can_speed, version: S.sel.version, kind: S.sel.kind },
+    2, "Writing firmware " + S.sel.version, "Continue", dfuFinish,
+    (e, after) => {
+      if (e.code !== "needs_root" || !e.result || !e.result.command) return;
+      after.innerHTML = `${note("warn", `<span>${esc(e.message)}</span>`)}
+        <div style="margin-top:14px">${cmd(e.result.command)}</div>
+        <p class="muted small" style="margin-top:10px">It writes the image you chose. When it prints "File downloaded successfully" the probe is flashed; unplug it and plug it back in.</p>
+        <div class="actions" style="margin-top:14px"><button class="btn quiet" id="again">Try again here</button></div>`;
+      on("#again", dfuFlashStep);
+    });
+}
+
+function dfuFinish(job) {
+  const L = S.link, dev = (job && job.result && job.result.device) || "";
+  const speed = Number(L.can_speed).toLocaleString("en");
+  show(`
+    <section class="banner"><span class="tick">${ICON.tick.replace('width="22" height="22"', 'width="28" height="28"')}</span>
+      <div><h2>Firmware ${esc(S.sel.version)} is on the probe</h2>
+      <p>${S.sel.kind === "lite" ? "Lite" : "Full"} build for ${L.protocol === "CAN" ? "CAN at " + speed + " baud" : "USB"}, with a fresh Katapult bootloader.</p></div>
+    </section>
+    ${L.protocol === "USB" ? `
+      <section class="card"><h3>Check your Klipper config</h3>
+        ${dev ? `<p>The probe is back on USB. Its <code>serial:</code> line in <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> should be:</p>${cmd("serial: " + dev)}`
+              : `<p>The probe has not shown up on USB yet. Unplug it and plug it back in, then look in <code>/dev/serial/by-id/</code> for a <code>usb-Cartographer_</code> device and use it as the <code>serial:</code> in your config.</p>`}
+      </section>
+      <section class="card" id="restart"><h3>Restart Klipper firmware</h3>${busy("Checking whether the printer is busy…")}</section>`
+    : `<section class="card"><h3>Wire the probe for CAN</h3>
+        <p>The probe now talks CAN at ${speed} baud, so it no longer shows up on USB. Unplug it, wire it to your CAN bus, and put its <code>canbus_uuid</code> in <code>[mcu cartographer]</code> or <code>[mcu scanner]</code>.</p>
+        <p class="muted">Your CAN bus must run at ${speed} baud.</p></section>`}`, 3);
+  if (L.protocol === "USB") restartCard();
+}
+
+/* ---------------------------------------------------------------- switch flow */
+function switchConfirm() {
+  show(`
+    ${head("Switch a probe from USB to CAN", "For a Cartographer V3 or V4. It must be plugged into this printer by USB right now.")}
+    <section class="card">
+      <h3>What will happen</h3>
+      <ol class="plain">
+        <li>The Katapult bootloader is replaced with its CAN version, over USB.</li>
+        <li>You unplug the probe and re-install it wired for CAN.</li>
+        <li>CAN firmware is flashed over the CAN bus.</li>
+      </ol>
+      ${note("warn", "<span>After the first step the probe no longer answers on USB. Going back needs the CAN to USB switch, or DFU mode.</span>")}
+      <div class="actions"><button class="btn" id="yes">Find my probe</button><button class="btn quiet" id="no">Cancel</button></div>
+    </section>`, 0);
+  on("#no", home);
+  on("#yes", switchDevice);
+}
+
+async function switchDevice() {
+  const title = "Looking for the probe on USB";
+  show(`${head(title)}<div class="card">${busy("Checking USB devices and looking up the CAN UUID…")}</div>`, 0);
+  let d;
+  try { d = await api("/api/switch/device"); }
+  catch (e) { show(`${head(title)}${failBox(e, true)}`, 0); return on("#retry", switchDevice); }
+  if (S.flow !== "switch") return;
+  if (!d.device) {
+    show(`${head("No Cartographer found on USB")}
+      ${note("warn", `<span>Check the probe is plugged into this printer with a USB cable. It shows up as <code>usb-Cartographer_…</code>.</span>`)}
+      <div class="actions"><button class="btn" id="retry">Look again</button></div>`, 0);
+    return on("#retry", switchDevice);
+  }
+  const pick = { probe: d.probe, speed: "" };
+  const draw = () => {
+    const speeds = pick.probe ? d.speeds[pick.probe] : [];
+    if (!speeds.includes(pick.speed)) pick.speed = speeds[0] || "";
+    show(`${head(d.probe ? "Found your Cartographer " + esc(d.probe.toUpperCase()) : "Found a Cartographer on USB")}
+      <section class="card">
+        <dl class="facts">
+          <dt>USB device</dt><dd class="mono">${esc(d.device)}</dd>
+          ${d.probe ? `<dt>Probe</dt><dd>Cartographer ${esc(d.probe.toUpperCase())}</dd>` : ""}
+          <dt>CAN UUID</dt><dd class="mono">${d.uuid ? esc(d.uuid) : "Not known yet"}</dd>
+        </dl>
+        ${d.probe ? `<img class="probe small" src="/resources/${esc(d.probe)}.webp" alt="Photo of a Cartographer ${esc(d.probe.toUpperCase())} probe">`
+                  : `<div class="group"><h4>Which probe is it?</h4>${probeOpts(pick.probe)}</div>`}
+        ${pick.probe ? `<div class="group"><h4>What speed does your CAN bus run at?</h4>
+          ${speeds.length ? `<div class="opts">${speeds.map(sp => `<label class="opt"><span><input type="radio" name="speed" value="${sp}"${sp === pick.speed ? " checked" : ""}>${baud(sp)} baud</span></label>`).join("")}</div>`
+                          : `<p class="muted">This copy of the firmware has no CAN Katapult deployer for this probe, so the switch cannot run.</p>`}</div>` : ""}
+      </section>
+      ${d.uuid ? "" : note("", "<span>This probe's CAN UUID is not known yet. That is fine: it will be read from the CAN bus once the probe is re-installed.</span>")}
+      <div class="actions"><button class="btn" id="next"${pick.probe && pick.speed ? "" : " disabled"}>Choose CAN firmware</button></div>`, 0);
+    stage.querySelectorAll("input[name=probe]").forEach(r => r.addEventListener("change", e => { pick.probe = e.target.value; draw(); }));
+    stage.querySelectorAll("input[name=speed]").forEach(r => r.addEventListener("change", e => { pick.speed = e.target.value; }));
+    on("#next", () => {
+      S.link = { probe: pick.probe, protocol: "CAN", can_speed: pick.speed, uuid: d.uuid, identifier: d.uuid };
+      S.current = "";
+      firmwareStep(1);
+    });
+  };
+  draw();
+}
+
+/* CAN -> USB: find the probe in the Klipper config; the type and UUID can be corrected by hand */
+async function toUsbStart() {
+  const title = "Switch a probe from CAN to USB";
+  show(`${head(title)}<div class="card">${busy("Reading the Klipper config and asking Moonraker…")}</div>`, 0);
+  let d, u;
+  try { d = await api("/api/detect"); u = await api("/api/switch/usb"); }
+  catch (e) { show(`${head(title)}${failBox(e, true)}`, 0); return on("#retry", toUsbStart); }
+  if (S.flow !== "tousb") return;
+  const pick = { probe: d.probe === "v3" || d.probe === "v4" ? d.probe : "", uuid: d.protocol === "CAN" ? d.canbus_uuid : "", iface: "can0" };
+  const keep = () => {
+    pick.uuid = $("#uuid", stage).value.trim().toLowerCase().replace(/^0x/, "").replace(/[:\-\s]/g, "");
+    pick.iface = ($("#iface", stage).value.trim().toLowerCase().replace(/^(\d+)$/, "can$1")) || "can0";
+  };
+  const draw = () => {
+    show(`
+      ${head(title, "For a Cartographer V3 or V4 that is on the CAN bus right now.")}
+      <div class="split">
+        <section class="card">
+          <div class="group"><h4>Which probe is it?</h4>${probeOpts(pick.probe)}
+            ${d.probe === "v3" || d.probe === "v4" ? `<p class="muted small">Detected as a ${esc(d.probe.toUpperCase())} from your printer.</p>` : `<p class="muted small">The probe type could not be detected, so choose it here.</p>`}</div>
+          <div class="group"><label for="uuid"><h4>CAN UUID</h4></label>
+            <input type="text" id="uuid" value="${esc(pick.uuid)}" spellcheck="false" autocomplete="off" maxlength="20">
+            <span class="muted small">${d.protocol === "CAN" && d.canbus_uuid ? "From the <code>canbus_uuid</code> in your Klipper config." : "No <code>canbus_uuid</code> for the probe was found in your Klipper config. Enter its 12-character UUID."}</span></div>
+          <div class="group"><label for="iface"><h4>CAN interface</h4></label>
+            <input type="text" id="iface" value="${esc(pick.iface)}" spellcheck="false" autocomplete="off">
+            <span class="muted small">Usually can0.</span></div>
+          <div id="msg"></div>
+          <div class="actions"><button class="btn" id="next">Choose USB firmware</button><button class="btn quiet" id="no">Cancel</button></div>
+        </section>
+        <aside class="card well">
+          <h4>What will happen</h4>
+          <ol class="plain">
+            <li>The Katapult bootloader is replaced with its USB version, over the CAN bus.</li>
+            <li>You disconnect the probe from CAN and plug it in with a USB cable.</li>
+            <li>USB firmware is flashed over USB.</li>
+          </ol>
+          <p class="muted small">After the first step the probe no longer answers on CAN. Going back needs the USB to CAN switch, or DFU mode.</p>
+        </aside>
+      </div>`, 0);
+    stage.querySelectorAll("input[name=probe]").forEach(r => r.addEventListener("change", e => { keep(); pick.probe = e.target.value; draw(); }));
+    on("#no", home);
+    on("#next", () => {
+      keep();
+      const bad = !pick.probe ? "Choose whether the probe is a V3 or a V4."
+        : !/^[0-9a-f]{12}$/.test(pick.uuid) ? "The CAN UUID should be 12 hexadecimal characters."
+        : !u.deployers[pick.probe] ? "This copy of the firmware has no USB Katapult deployer for this probe, so the switch cannot run." : "";
+      if (bad) { $("#msg", stage).innerHTML = note("bad", `<span>${bad}</span>`); return; }
+      S.sw = { uuid: pick.uuid, iface: pick.iface };
+      S.link = { probe: pick.probe, protocol: "USB", can_speed: "", uuid: "", identifier: "" };
+      S.current = d.protocol === "CAN" ? d.current_fw : "";
+      firmwareStep(1);
+    });
+  };
+  draw();
+}
+
+function moveUsbStep(job) {
+  const L = S.link;
+  const T = S.tools = (job && job.result && job.result.tool) ? job.result : (S.tools || { python: "python3", tool: "flashtool.py", fw_root: "firmware" });
+  show(`
+    ${head("Disconnect from CAN and plug in by USB", "The probe is now waiting in its USB bootloader. Power down if your wiring needs it; the probe keeps waiting.")}
+    <div id="usb"></div>
+    <div class="actions"><button class="btn" id="check">The probe is connected by USB</button></div>
+    <section class="card well">
+      <h4>To finish by hand instead</h4>
+      ${cmd(`${T.python} ${T.tool} -f ${T.fw_root}/${S.sel.path} -d /dev/serial/by-id/<usb-katapult_...>`)}
+      <p class="muted small">Run it on the printer once the probe is on USB. <code>ls /dev/serial/by-id/</code> shows its name.</p>
+    </section>`, 3);
+  on("#check", async () => {
+    const box = $("#usb", stage), btn = $("#check", stage);
+    btn.disabled = true;
+    box.innerHTML = `<div class="card">${busy("Looking for the probe on USB…")}</div>`;
+    let c;
+    try { c = await api("/api/switch/usb?probe=" + L.probe); }
+    catch (e) { box.innerHTML = failBox(e); btn.disabled = false; return; }
+    btn.disabled = false;
+    if (!c.devices.length) { box.innerHTML = note("warn", `<span>No device waiting in Katapult was found on USB. Check the cable, then try again. It shows up as <code>usb-katapult_…</code>.</span>`); return; }
+    if (c.matched && c.devices.length === 1) return flashStep(true);
+    box.innerHTML = `${note("warn", `<span>${c.matched ? "More than one device with this probe's processor is waiting in Katapult" : "A device is waiting in Katapult, but its name does not match this probe's processor"}: <span class="mono">${esc(c.devices.map(x => x.split("/").pop()).join(", "))}</span>. The first one will be flashed. Unplug any other board that is in Katapult first.</span>`)}
+      <div class="actions" style="margin-top:14px"><button class="btn caution" id="flash">Flash ${esc(c.devices[0].split("/").pop())}</button></div>`;
+    on("#flash", () => flashStep(true));
+  });
+}
+
+function deployerStep() {
+  const L = S.link;
+  if (S.flow === "tousb") {
+    return runJob({ action: "deployer", direction: "usb", probe: L.probe, uuid: S.sw.uuid, can_interface: S.sw.iface },
+      2, "Replacing the bootloader", "Continue", moveUsbStep);
+  }
+  runJob({ action: "deployer", direction: "can", probe: L.probe, can_speed: L.can_speed }, 2, "Replacing the bootloader", "Continue", rewireStep);
+}
+
+function rewireStep(job) {
+  const L = S.link;
+  const T = S.tools = (job && job.result && job.result.tool) ? job.result : (S.tools || { python: "python3", tool: "flashtool.py", fw_root: "firmware" });
+  show(`
+    ${head("Unplug the probe and wire it for CAN", `The probe is now waiting on the CAN bus at ${baud(L.can_speed)} baud. Power down if your wiring needs it; the command below still works afterwards.`)}
+    <div id="can"></div>
+    <div class="actions"><button class="btn" id="check">The probe is connected by CAN</button></div>
+    <section class="card well">
+      <h4>To finish by hand instead</h4>
+      ${cmd(`${T.python} ${T.tool} -i ${S.sel.iface} -f ${T.fw_root}/${S.sel.path} -u ${L.uuid || "<canbus uuid>"}`)}
+      <p class="muted small">Run it on the printer once the probe is on the CAN bus.</p>
+    </section>`, 3);
+  on("#check", async () => {
+    const box = $("#can", stage), btn = $("#check", stage);
+    btn.disabled = true;
+    box.innerHTML = `<div class="card">${busy("Checking " + S.sel.iface + " for the probe…")}</div>`;
+    let c;
+    try { c = await api(`/api/can?interface=${encodeURIComponent(S.sel.iface)}&query=1`); }
+    catch (e) { box.innerHTML = failBox(e); btn.disabled = false; return; }
+    btn.disabled = false;
+    if (!c.up) { box.innerHTML = note("warn", `<span>CAN interface ${esc(c.interface)} is not up. Connect the probe and check your CAN adapter, then try again.</span>`); return; }
+    const kat = c.nodes.filter(n => /katapult|canboot/i.test(n.app));
+    if (L.uuid && (kat.some(n => n.uuid === L.uuid) || !c.nodes.length)) {
+      // Known UUID: allow a flash even if the bus query was inconclusive; the flash tool reports a missing node itself
+      if (!kat.some(n => n.uuid === L.uuid)) {
+        box.innerHTML = `${note("warn", `<span>The probe did not answer a bus query on ${esc(c.interface)}. Check wiring, termination and that the bus runs at ${baud(L.can_speed)} baud. You can still try to flash.</span>`)}
+          <div class="actions" style="margin-top:14px"><button class="btn caution" id="flash">Try to flash anyway</button></div>`;
+        return on("#flash", () => flashStep(false));
+      }
+      return flashStep(false);
+    }
+    if (!kat.length) {
+      box.innerHTML = `${note("warn", `<span>No device waiting in Katapult was found on ${esc(c.interface)}. Check wiring, termination and that the bus runs at ${baud(L.can_speed)} baud.</span>`)}
+        ${c.output ? `<pre class="cmd" style="margin-top:14px">${esc(c.output)}</pre>` : ""}`;
+      return;
+    }
+    box.innerHTML = `<section class="card"><h3>Which device is the probe?</h3>
+      <p class="muted">These devices are waiting in Katapult on ${esc(c.interface)}. Only a device you have just switched should be listed.</p>
+      <div class="opts">${kat.map((n, i) => `<label class="opt"><span class="mono"><input type="radio" name="node" value="${esc(n.uuid)}"${i === 0 ? " checked" : ""}>${esc(n.uuid)}</span></label>`).join("")}</div>
+      <div class="actions"><button class="btn" id="flash">Flash this device</button></div></section>`;
+    on("#flash", () => { L.uuid = L.identifier = $("input[name=node]:checked", stage).value; flashStep(false); });
+  });
+}
+
+home();
+</script>
+</body>
+</html>
