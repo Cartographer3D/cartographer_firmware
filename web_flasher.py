@@ -518,7 +518,8 @@ def firmware_versions(probe, protocol, can_speed, process="Update"):
                 if (speed != can_speed) if protocol == "CAN" else bool(speed):
                     continue
                 lite = g("is_lite").lower() in ("yes", "true", "1", "y")
-                if process != "DFU" and protocol == "USB" and lite != (USB_BUILD == "lite"):
+                # A K1-type host cannot keep up with Full over USB, so it is only offered Lite
+                if process != "DFU" and protocol == "USB" and USB_BUILD == "lite" and not lite:
                     continue
                 v = versions.setdefault(g("firmware_version"), {"paths": {"full": [], "lite": []}, "need": None})
                 v["paths"]["lite" if lite else "full"].append(g("filepath"))

@@ -212,7 +212,7 @@ let S = {};
 const isSwitch = () => S.flow === "switch" || S.flow === "tousb";
 const baud = n => Number(n).toLocaleString("en");
 // Radio cards for "which probe?", each with a photo where there is one (none yet for the C36)
-const PHOTOS = ["v3", "v4"];
+const PHOTOS = ["v3", "v4", "c36"];
 const probeOpts = (cur, list = ["v3", "v4", "c36"]) => `<div class="opts">${list.map(v => `<label class="opt"><span><input type="radio" name="probe" value="${v}"${cur === v ? " checked" : ""}>Cartographer ${v.toUpperCase()}</span>${PHOTOS.includes(v) ? `<img src="/resources/${v}.webp" alt="Photo of a Cartographer ${v.toUpperCase()} probe" loading="lazy">` : ""}</label>`).join("")}</div>`;
 
 async function api(path, body) {

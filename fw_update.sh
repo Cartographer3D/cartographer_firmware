@@ -697,7 +697,7 @@ detect_cartographer_plugin_version() {
 FWU_PROCESS="Update"
 
 # Read firmware_list.csv once: every FWU_PROCESS row for DETECTED_PROBE / FWU_PROTOCOL / FWU_CAN_SPEED
-# (USB updates are also limited to the Full or Lite build this host needs), newest version first.
+# (on a K1-type host USB updates are limited to the Lite build), newest version first.
 load_firmware_rows() {
     local v k p m last=""
     FW_VER=() FW_KIND=() FW_PATH=() FW_MIN=() FWU_VERSIONS=()
@@ -740,7 +740,7 @@ try:
             if (speed != can_speed) if proto == "CAN" else bool(speed):
                 continue
             lite = g("is_lite").lower() in ("yes", "true", "1", "y")
-            if process != "DFU" and proto == "USB" and lite != (usb_build == "lite"):
+            if process != "DFU" and proto == "USB" and usb_build == "lite" and not lite:
                 continue
             need = vtuple(g("min_plugin_version")) if g("min_plugin_version") else None
             rows.append((
