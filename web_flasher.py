@@ -6,7 +6,7 @@
 
 Standard library only, so it runs with the system python3 on any Klipper host.
 It does the same work as fw_update.sh: finds the probe, picks firmware from
-firmware_list.csv, flashes it with Katapult's flash tool, offers a Klipper
+firmware_list.csv or a .bin file you add, flashes it with Katapult's flash tool, offers a Klipper
 FIRMWARE_RESTART, and can convert a V4 probe from USB to CAN.
 
 The page can flash hardware and restart Klipper, so by default it only answers
@@ -16,6 +16,7 @@ clients on the local network (see --public / --allow-host).
 import argparse
 import csv
 import glob
+import hashlib
 import ipaddress
 import json
 import os
@@ -23,6 +24,7 @@ import re
 import socket
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -30,6 +32,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -51,6 +55,7 @@ KLIPPY_PY = os.path.join(KLIPPY_ENV, "bin", "python")
 PIP = os.path.join(KLIPPY_ENV, "bin", "pip")
 CSV_PATH = os.path.join(SCRIPT_DIR, "firmware_list.csv")
 FW_ROOT = os.path.join(SCRIPT_DIR, "firmware")
+CUSTOM_DIR = os.path.join(SCRIPT_DIR, "custom-firmware")  # files added from the page; kept out of git
 # Katapult deployers: flashed like firmware, they replace the bootloader with one for another connection
 DEPLOYERS = {
     ("v3", "usb"): "v2-v3/katapult-deployer/katapult-deployer-usb.bin",
@@ -61,19 +66,36 @@ DEPLOYERS = {
     ("v4", "1000000"): "v4/katapult-deployer/katapult_deployer_v4_CAN_1M.bin",
     ("v4", "500000"): "v4/katapult-deployer/katapult_deployer_v4_CAN_500K.bin",
     ("v4", "250000"): "v4/katapult-deployer/katapult_deployer_v4_CAN_250K.bin",
+    ("c36", "usb"): "c36/katapult-deployer/katapult_deployer_c36_USB.bin",
+    ("c36", "1000000"): "c36/katapult-deployer/katapult_deployer_c36_CAN_1M.bin",
+    ("c36", "500000"): "c36/katapult-deployer/katapult_deployer_c36_CAN_500K.bin",
+    ("c36", "250000"): "c36/katapult-deployer/katapult_deployer_c36_CAN_250K.bin",
 }
-PROBE_MCU = {"v3": "stm32f042", "v4": "stm32g4"}
+PROBES = ("v3", "v4", "c36")
+PROBE_MCU = {"v3": "stm32f042", "v4": "stm32g4", "c36": "stm32g4"}
+# Same processor, so nothing but the name of the running firmware tells these apart
+SAME_MCU = ["v4", "c36"]
+
+
+def probe_from_fw_name(name):
+    """v4 or c36 when a V4-type probe's firmware says which it is, else "". V4 5.x was called "HT";
+    V4 6.3.0 names neither, so the user has to choose."""
+    m = re.search(r"\b(C36|V4|HT)\b", name or "", re.I)
+    return "" if not m else "c36" if m.group(1).lower() == "c36" else "v4"
 
 
 def deployer_path(probe, target):
-    """Full path of the deployer for probe (v3 | v4) and target (usb | CAN speed), or "" if missing."""
+    """Full path of the deployer for probe (v3 | v4 | c36) and target (usb | CAN speed), or "" if missing."""
     rel = DEPLOYERS.get((probe, target))
     path = os.path.join(FW_ROOT, rel) if rel else ""
     return path if path and os.path.isfile(path) else ""
 
 
 def probe_from_usb_name(name):
+    """c36 from its own USB name, else v3 or v4 from the processor in it; "v4" may also be a C36."""
     low = os.path.basename(name or "").lower()
+    if "cartographerc36_" in low:
+        return "c36"
     if "stm32f042" in low:
         return "v3"
     if "stm32g431" in low or "stm32g474" in low:
@@ -162,17 +184,46 @@ def by_id(pattern):
 RE_GENERIC_USB = r"^usb-Klipper_stm32g431"
 
 
+def chip_serial(path):
+    """The chip serial at the end of a by-id name. It stays the same across firmware and Katapult."""
+    name = os.path.basename(path or "")
+    return name.rsplit("_", 1)[1] if name.startswith("usb-") and "_" in name else ""
+
+
 def is_generic_usb(path):
     return bool(re.match(RE_GENERIC_USB, os.path.basename(path or "")))
 
 
+# Klipper cannot answer in these states: a question to it hangs until the request times out
+KLIPPER_SILENT = ("startup", "disconnected")
+
+
+def klipper_state():
+    """ready | startup | shutdown | error | disconnected, or "" when Moonraker itself does not answer."""
+    info = moonraker("/server/info")
+    if info is None:
+        return ""
+    return "disconnected" if info.get("klippy_connected") is False else info.get("klippy_state") or "ready"
+
+
+def klipper_objects(names):
+    """Status of these Klipper objects, or None if Klipper cannot answer."""
+    if klipper_state() in ("",) + KLIPPER_SILENT:
+        return None
+    return moonraker("/printer/objects/query?" + "&".join(urllib.parse.quote(n) for n in names))
+
+
 def print_state():
-    """Klipper print state from Moonraker: {reachable, state, printing}."""
-    res = moonraker("/printer/objects/query?print_stats")
+    """Print state from Moonraker: {reachable, klipper, state, printing}. Klipper only prints while it is
+    "ready"; if it is ready but the question fails, reachable is False so nothing is assumed."""
+    klipper = klipper_state()
+    if klipper and klipper != "ready":
+        return {"reachable": True, "klipper": klipper, "state": "", "printing": False}
+    res = moonraker("/printer/objects/query?print_stats") if klipper else None
     if res is None:
-        return {"reachable": False, "state": "", "printing": False}
+        return {"reachable": False, "klipper": klipper, "state": "", "printing": False}
     state = ((res.get("status") or {}).get("print_stats") or {}).get("state", "")
-    return {"reachable": True, "state": state, "printing": state in ("printing", "paused")}
+    return {"reachable": True, "klipper": klipper, "state": state, "printing": state in ("printing", "paused")}
 
 
 # --------------------------------------------------------------------------------------
@@ -248,7 +299,8 @@ def gather_identity():
                         current = m.group(1).lower()
                         in_block = seen = True
                         continue
-                    if s.startswith("["):
+                    # "=====" ends the config copy in klippy.log; CONFIG_SERIAL=y further on is not a serial
+                    if s.startswith(("[", "=====")):
                         in_block = False
                         continue
                     if not in_block or not s or s.startswith("#"):
@@ -318,24 +370,28 @@ def dfu_status():
     """What the DFU recovery page needs: the device, a guess at the probe type, and the images on offer."""
     devices = dfu_devices()
     installed = shutil.which("dfu-util") is not None
-    flash_kb, guess, prefix = 0, "", []
+    flash_kb, guess, prefix, choices = 0, "", [], list(PROBES)
     if installed and len(devices) == 1:
         prefix = dfu_prefix(devices[0])
         try:
             out = subprocess.run((prefix or []) + ["dfu-util", "-l"], capture_output=True, text=True, timeout=15).stdout
         except Exception:
             out = ""
-        # V3 is an STM32F042 (32 KB of flash), V4 an STM32G431 (128 KB)
+        # V3 is an STM32F042 (32 KB of flash), V4 and C36 an STM32G431 (128 KB)
         m = re.search(r"/0x08000000/0*(\d+)\*0*(\d+)K", out)
         if m:
             flash_kb = int(m.group(1)) * int(m.group(2))
-            guess = "v3" if flash_kb <= 32 else "v4" if flash_kb >= 64 else ""
+            if flash_kb <= 32:
+                guess = "v3"
+            elif flash_kb >= 64:
+                choices = SAME_MCU
     links = {}
-    for probe in ("v3", "v4"):
+    for probe in PROBES:
         links[probe] = [{"protocol": pr, "can_speed": sp}
                         for pr, sp in (("USB", ""), ("CAN", "1000000"), ("CAN", "500000"), ("CAN", "250000"))
                         if firmware_versions(probe, pr, sp, "DFU")]
     return {"installed": installed, "devices": devices, "flash_kb": flash_kb, "guess": guess,
+            "choices": choices,
             "needs_root": prefix is None, "links": links}
 
 
@@ -365,6 +421,173 @@ def api_device(url):
         return json.loads(body)
     except ValueError:
         return {}
+
+
+RE_USB_MCU = re.compile(r"_((?:stm32|rp2|sam|lpc|at)[a-z0-9]*)_([0-9a-z]+)", re.I)
+
+
+def usb_mcu(name):
+    """Processor named in a Klipper or Katapult by-id name, else ""."""
+    m = RE_USB_MCU.search(os.path.basename(name or ""))
+    return m.group(1).lower() if m else ""
+
+
+def mcu_probes(mcu):
+    """The probes that use this processor. Every probe while it is not known."""
+    return [p for p in PROBES if mcu.startswith(PROBE_MCU[p])] if mcu else list(PROBES)
+
+
+def api_check(kind, ident):
+    """Look a device up in the Cartographer3D API: (True | False | None if it did not answer, record).
+    The API files USB probes under their Cartographer name only, so a probe that now calls itself
+    Klipper or Katapult is looked up by its processor and chip serial under that name."""
+    if kind == "usb":
+        m = RE_USB_MCU.search(os.path.basename(ident))
+        if not m:
+            return False, {}
+        serial = m.group(2)
+        url = "%s/q/device_name/usb-Cartographer_%s_%s-if00" % (API_ROOT, m.group(1).lower(), serial)
+        same = lambda rec: serial.lower() in str(rec.get("device_name")).lower()
+    else:
+        url = "%s/q/uuid/%s" % (API_ROOT, ident)
+        same = lambda rec: normalize_uuid(rec.get("device_uuid")) == ident
+    status, body = http_request(url, timeout=10)
+    if status == 404:
+        return False, {}
+    try:
+        rec = json.loads(body) if status == 200 else None
+    except ValueError:
+        rec = None
+    if not isinstance(rec, dict):
+        return None, {}
+    return (True, rec) if same(rec) else (False, {})
+
+
+def config_mcus():
+    """Every [mcu] section with a serial or canbus_uuid: {section, serial, uuid, iface}."""
+    def read(path):
+        out, cur = [], None
+        try:
+            with open(path, "r", errors="replace") as fh:
+                for line in fh:
+                    s = line.split("#")[0].strip()
+                    if s.startswith("====="):  # end of the config copy in klippy.log
+                        cur = None
+                        continue
+                    if s.startswith("["):
+                        m = re.match(r"\[(mcu(?:\s+[^\]]+)?)\]", s, re.I)
+                        cur = {"section": " ".join(m.group(1).split()), "serial": "", "uuid": "", "iface": ""} if m else None
+                        if cur:
+                            out.append(cur)
+                        continue
+                    m = re.match(r"(serial|canbus_uuid|canbus_interface)\s*[:=]\s*(\S+)", s) if cur else None
+                    if m:
+                        key = {"canbus_uuid": "uuid", "canbus_interface": "iface"}.get(m.group(1), "serial")
+                        cur[key] = normalize_uuid(m.group(2)) if key == "uuid" else m.group(2)
+        except OSError:
+            pass
+        return [c for c in out if c["serial"] or c["uuid"]]
+
+    found = [c for path in collect_config_files() for c in read(path)]
+    if not found:  # an unusual config layout: Klipper copies its whole config into the log
+        log = find_klippy_log()
+        found = read(log) if log else []
+    return found
+
+
+def can_interfaces():
+    """{name: bus speed as text, or ""} for every CAN interface of this host."""
+    out = {}
+    for path in sorted(glob.glob("/sys/class/net/*/type")):
+        try:
+            with open(path) as f:
+                if f.read().strip() != "280":  # ARPHRD_CAN
+                    continue
+        except OSError:
+            continue
+        name, speed = path.split("/")[-2], ""
+        try:
+            text = subprocess.run(["ip", "-d", "link", "show", name], capture_output=True, text=True, timeout=5).stdout
+            m = re.search(r"\bbitrate (\d+)", text)
+            speed = m.group(1) if m and m.group(1) in ("250000", "500000", "1000000") else ""
+        except Exception:
+            pass
+        out[name] = speed
+    return out
+
+
+def list_devices():
+    """Everything on USB and CAN that might be the probe, for when detection does not find it.
+    rank: "match" (in the Cartographer3D API), "likely" (its name, firmware or config section says so),
+    "unknown", or "no" (it cannot be one: another processor, or the printer's main board)."""
+    mcus = config_mcus()
+    names = sorted({c["section"] for c in mcus})
+    res = klipper_objects(names) if names else None
+    status = (res or {}).get("status") or {}
+    ifaces = can_interfaces()
+    printing = print_state()["printing"]
+
+    devices = []
+    for path in by_id(""):
+        name = os.path.basename(path)
+        serial = RE_USB_MCU.search(name)
+        cfg = next((c for c in mcus if c["serial"] and (
+            os.path.realpath(c["serial"]) == os.path.realpath(path)
+            or (serial and serial.group(2).lower() in c["serial"].lower()))), None)
+        low = name.lower()
+        app = next((a for k, a in (("katapult", "Katapult"), ("canboot", "Katapult"), ("cartographer", "Cartographer"),
+                                   ("klipper", "Klipper")) if k in low), "")
+        devices.append({"kind": "usb", "id": path, "name": name, "app": app, "iface": "", "can_speed": "",
+                        "section": cfg["section"] if cfg else "", "mcu": usb_mcu(name)})
+
+    nodes, notes = {}, []
+    for iface, speed in ifaces.items():
+        if printing:
+            notes.append("%s was not searched because a print is in progress." % iface)
+            continue
+        found = can_status(iface, True)
+        if not found["up"]:
+            notes.append("%s is not up, so it was not searched." % iface)
+        for n in found["nodes"]:
+            nodes[n["uuid"]] = {"iface": iface, "can_speed": speed, "app": n["app"], "section": ""}
+    for c in mcus:  # devices Klipper is already talking to do not answer a bus search
+        if RE_UUID.match(c["uuid"]):
+            iface = c["iface"] or "can0"
+            node = nodes.setdefault(c["uuid"], {"iface": iface, "can_speed": ifaces.get(iface, ""), "app": "", "section": ""})
+            node["section"] = c["section"]
+    for uuid, n in sorted(nodes.items()):
+        devices.append(dict(n, kind="can", id=uuid, name=uuid, mcu=""))
+
+    for d in devices:
+        info = status.get(d["section"]) or {}
+        const = info.get("mcu_constants") or {}
+        d["mcu"] = d["mcu"] or str(const.get("MCU") or "").lower()
+        d["firmware"] = str(info.get("mcu_version") or "")
+        if d["kind"] == "can" and str(const.get("CANBUS_FREQUENCY")) in ("250000", "500000", "1000000"):
+            d["can_speed"] = str(const["CANBUS_FREQUENCY"])
+
+    def judge(d):
+        possible = bool(mcu_probes(d["mcu"])) and (d["kind"] == "can" or bool(d["mcu"]))
+        d["api"], rec = api_check(d["kind"], d["name"]) if possible else (False, {})
+        d["mcu"] = d["mcu"] or str(rec.get("mcu_type") or "").lower()
+        d["registered_as"] = str(rec.get("firmware_version") or "")
+        named = d["section"].lower() in ("mcu cartographer", "mcu scanner")
+        d["choices"] = mcu_probes(d["mcu"]) if possible else []
+        d["probe"] = d["choices"][0] if len(d["choices"]) == 1 else ""
+        if d["choices"] == SAME_MCU:  # only the running firmware or the C36's own USB name tells these apart
+            d["probe"] = "c36" if probe_from_usb_name(d["name"]) == "c36" else probe_from_fw_name(d["firmware"])
+        d["rank"] = ("no" if not d["choices"] else "match" if d["api"] else "no" if d["section"].lower() == "mcu"
+                     else "likely" if d["app"] == "Cartographer" or named or "cartographer" in d["firmware"].lower()
+                     else "unknown")
+        v = re.search(r"\d+\.\d+\.\d+", d["firmware"])
+        d["current_fw"] = v.group(0) if v and "cartographer" in d["firmware"].lower() else ""
+        return d
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        devices = list(pool.map(judge, devices))
+    devices.sort(key=lambda d: ("match", "likely", "unknown", "no").index(d["rank"]))
+    return {"devices": devices, "notes": notes, "can_interfaces": sorted(ifaces), "dfu": dfu_device(),
+            "api_down": any(d["api"] is None for d in devices)}
 
 
 def plugin_version():
@@ -407,17 +630,22 @@ def detect():
     elif ident["canbus"] and api_device(
             "%s/q/uuid/%s?update=1" % (API_ROOT, quote(ident["canbus"]))) is not None:
         probe, via = "v4", "api_uuid"
+    elif generic or usb_scan == "katapult":  # its name says Klipper or Katapult: ask by chip serial
+        known, _ = api_check("usb", ident["serial"])
+        if known:
+            probe, via, generic = probe_from_usb_name(ident["serial"]) or "v4", "api_usb", False
 
     kind = "scanner" if ident["section"] == "scanner" else "cartographer"
-    res = moonraker("/printer/objects/query?mcu%20" + kind)
+    res = klipper_objects(["mcu " + kind])
     blob = json.dumps(res) if res is not None else ""
     freq = ""
     m = re.search(r'"CANBUS_FREQUENCY"\s*:\s*(\d+)', blob)
     if m:
         freq = m.group(1)
-    current = ""
+    current = fw_name = ""
     m = re.search(r'"mcu_version"\s*:\s*"([^"]*)"', blob)
     if m:
+        fw_name = m.group(1)
         v = re.search(r"\d+\.\d+\.\d+", m.group(1)) or re.search(r"\d+\.\d+", m.group(1))
         current = v.group(0) if v else ""
 
@@ -435,6 +663,15 @@ def detect():
         elif "stm32g431" in name or "stm32g474" in name:
             probe, via = "v4", "usb_name"
 
+    # choices: what the page lets the user pick from; probe_named: the firmware itself said which
+    choices, named = [], ""
+    usb_c36 = probe_from_usb_name(ident["serial"]) == "c36"
+    if probe == "unknown" and usb_c36:
+        probe, via = "v4", "usb_name"
+    if probe == "v4":
+        choices, named = SAME_MCU, probe_from_fw_name(fw_name) or ("c36" if usb_c36 else "")
+        probe = named or probe
+
     protocol, can_speed, assumed = "unknown", "", False
     if ident["canbus"]:
         protocol = "CAN"
@@ -445,13 +682,14 @@ def detect():
     elif ident["serial"]:
         protocol = "USB"
 
+    missing = bool(not ident["canbus"] and ident["serial"].startswith("/") and not os.path.exists(ident["serial"]))
     raw, triplet = plugin_version()
     return {
-        "probe": probe, "via": via, "protocol": protocol,
+        "missing": missing, "probe": probe, "choices": choices, "probe_named": bool(named), "via": via, "protocol": protocol,
         "can_speed": can_speed, "can_speed_assumed": assumed,
         "canbus_uuid": normalize_uuid(ident["canbus"]), "serial": ident["serial"],
         "device_name": device_name(ident["serial"]),
-        "current_fw": current, "moonraker": res is not None,
+        "current_fw": current, "klipper": klipper_state(),
         "klippy_log": ident["log"], "section_files": ident["section_files"],
         "usb_scanned": scanned, "usb_scan": usb_scan, "dfu": dfu,
         "generic": generic, "generic_count": generic_count,
@@ -481,7 +719,8 @@ def firmware_versions(probe, protocol, can_speed, process="Update"):
                 if (speed != can_speed) if protocol == "CAN" else bool(speed):
                     continue
                 lite = g("is_lite").lower() in ("yes", "true", "1", "y")
-                if process != "DFU" and protocol == "USB" and lite != (USB_BUILD == "lite"):
+                # A K1-type host cannot keep up with Full over USB, so it is only offered Lite
+                if process != "DFU" and protocol == "USB" and USB_BUILD == "lite" and not lite:
                     continue
                 v = versions.setdefault(g("firmware_version"), {"paths": {"full": [], "lite": []}, "need": None})
                 v["paths"]["lite" if lite else "full"].append(g("filepath"))
@@ -521,6 +760,167 @@ def firmware_file(probe, protocol, can_speed, version, kind, process="Update"):
                 raise JobError("Firmware file not found: %s" % rel)
             return path
     raise JobError("No %s firmware %s is listed for this probe and connection." % (kind, version))
+
+
+# --------------------------------------------------------------------------------------
+# Custom firmware: .bin files the user adds from the page
+# --------------------------------------------------------------------------------------
+
+FLASH_BASE = 0x08000000
+APP_OFFSET = 0x2000  # Katapult owns the first 8 KiB on every probe
+PROBE_FLASH = {"v3": 32 * 1024, "v4": 128 * 1024, "c36": 128 * 1024}
+MAX_CUSTOM = max(PROBE_FLASH.values())
+RE_CUSTOM = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+-]{0,95}\.bin")
+
+
+def klipper_dictionary(data):
+    """The data dictionary Klipper compresses into every build (version, processor, pins), or {}."""
+    for m in re.finditer(rb"\x78[\x01\x5e\x9c\xda]", data):
+        try:
+            d = json.loads(zlib.decompressobj().decompress(data[m.start():], 1 << 20))
+        except (zlib.error, ValueError):
+            continue
+        if isinstance(d, dict) and isinstance(d.get("config"), dict):
+            return d
+    return {}
+
+
+def starts_at(data, offset):
+    """True if a program built to run from this flash offset starts there (valid stack and reset vector)."""
+    if len(data) < offset + 8:
+        return False
+    stack, reset = struct.unpack_from("<II", data, offset)
+    return (0x20000000 < stack <= 0x20020000 and reset & 1 == 1
+            and FLASH_BASE + offset <= reset < FLASH_BASE + MAX_CUSTOM)
+
+
+def check_custom(data, probe, protocol, can_speed, process="Update"):
+    """(version, warnings) of a custom file that fits this probe and link; JobError says why one does not."""
+    dfu = process == "DFU"
+    if len(data) > PROBE_FLASH[probe] - (0 if dfu else APP_OFFSET):
+        raise JobError("This file is too big for a Cartographer %s." % probe.upper())
+    # A combined image runs from the start of flash; firmware for an update runs from after Katapult
+    combined = (starts_at(data, 0) and struct.unpack_from("<I", data, 4)[0] < FLASH_BASE + APP_OFFSET
+                and starts_at(data, APP_OFFSET))
+    app = starts_at(data, APP_OFFSET if combined else 0)
+    info = klipper_dictionary(data)
+    config = info.get("config", {})
+    if not app or not info:
+        raise JobError("This is not Cartographer firmware: no Klipper firmware was found in it. "
+                       "Bootloader and deployer files cannot be flashed here.")
+    if dfu and not combined:
+        raise JobError("This file has no Katapult bootloader in it. DFU recovery needs a combined "
+                       "Katapult + Cartographer image.")
+    if not dfu and combined:
+        raise JobError("This is a combined Katapult + Cartographer image, which only DFU recovery can flash. "
+                       "Use the file without Katapult.")
+    if not dfu and struct.unpack_from("<I", data, 4)[0] < FLASH_BASE + APP_OFFSET:
+        raise JobError("This firmware was not built for use with Katapult. Build it with an 8KiB bootloader offset.")
+    mcu = str(config.get("MCU") or "").lower()
+    if not mcu.startswith(PROBE_MCU[probe]):
+        raise JobError("This firmware is for another processor (%s), not a Cartographer %s."
+                       % (re.sub(r"[^a-z0-9]", "", mcu)[:20] or "unknown", probe.upper()))
+    speed = config.get("CANBUS_FREQUENCY")
+    built_for = "CAN at %s baud" % speed if speed else "USB"
+    if bool(speed) != (protocol == "CAN") or (speed and str(speed) != can_speed):
+        raise JobError("This firmware is built for %s, but the probe needs %s." % (
+            built_for, "CAN at %s baud" % can_speed if protocol == "CAN" else "USB"))
+    if "CANBUS_BRIDGE" in config or (speed and "RESERVE_PINS_USB" in config):
+        raise JobError("This is USB to CAN bridge firmware, not probe firmware.")
+
+    version = "".join(c for c in str(info.get("version") or "") if c.isprintable()).strip()[:60]
+    named = probe_from_fw_name(version)
+    if named and probe in SAME_MCU and named != probe:
+        raise JobError("This firmware calls itself %s, which is for a Cartographer %s, not a %s."
+                       % (version, named.upper(), probe.upper()))
+    warnings = []
+    if "cartographer" not in version.lower():
+        warnings.append("It does not call itself Cartographer firmware. Klipper firmware for another board "
+                        "with this processor looks the same from here.")
+    elif probe in SAME_MCU and not named:
+        warnings.append("It does not say whether it is for a V4 or a C36. They need different firmware.")
+    if USB_BUILD == "lite" and protocol == "USB" and "lite" not in version.lower():
+        warnings.append("It does not call itself a Lite build. This printer is too slow for a Full build over USB.")
+    return version or "unnamed", warnings
+
+
+def custom_path(name):
+    if not RE_CUSTOM.fullmatch(name):
+        raise JobError("That is not a custom firmware file name.")
+    return os.path.join(CUSTOM_DIR, name)
+
+
+def describe_custom(name, data, probe, protocol, can_speed, process):
+    version, warnings = check_custom(data, probe, protocol, can_speed, process)
+    return {"name": name, "version": version, "warnings": warnings, "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(), "path": custom_path(name)}
+
+
+def read_custom(name):
+    try:
+        with open(custom_path(name), "rb") as f:
+            return f.read(MAX_CUSTOM + 1)
+    except OSError:
+        raise JobError("The custom file %s is no longer on the printer. Add it again." % name)
+
+
+def custom_files(probe, protocol, can_speed, process):
+    """Files added earlier that fit this probe and link."""
+    out = []
+    try:
+        names = sorted(n for n in os.listdir(CUSTOM_DIR) if RE_CUSTOM.fullmatch(n))
+    except OSError:
+        return out
+    for name in names:
+        try:
+            out.append(describe_custom(name, read_custom(name), probe, protocol, can_speed, process))
+        except JobError:
+            continue
+    return out
+
+
+def add_custom(name, data, probe, protocol, can_speed, process):
+    """Check an uploaded file and keep it. A file of the same name is replaced."""
+    if not name.lower().endswith(".bin"):
+        raise JobError("Choose a .bin file.")
+    stem = re.sub(r"[^A-Za-z0-9._+-]+", "_", name[:-4]).lstrip(".+-")[:90] or "firmware"
+    info = describe_custom(stem + ".bin", data, probe, protocol, can_speed, process)
+    try:
+        os.makedirs(CUSTOM_DIR, exist_ok=True)
+        with open(os.path.join(CUSTOM_DIR, ".gitignore"), "w") as f:
+            f.write("*\n")
+        part = info["path"] + ".%d.part" % threading.get_ident()
+        with open(part, "wb") as f:
+            f.write(data)
+        os.replace(part, info["path"])
+    except OSError as e:
+        raise JobError("The file could not be saved on the printer: %s" % (e.strerror or e))
+    return info
+
+
+def remove_custom(name):
+    path = custom_path(name)
+    if _job is not None and _job.state == "running":
+        raise JobError("Wait for the running action to finish first.", "busy")
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise JobError("The file could not be removed: %s" % (e.strerror or e))
+    return {"removed": name}
+
+
+def chosen_firmware(p, probe, protocol, can_speed, process="Update"):
+    """Path of the file to flash: a listed version, or the exact custom file the user reviewed."""
+    if p.get("custom"):
+        name = str(p["custom"])
+        info = describe_custom(name, read_custom(name), probe, protocol, can_speed, process)
+        if info["sha256"] != p.get("sha256"):
+            raise JobError("%s has changed since you reviewed it. Nothing was flashed. Choose it again." % name)
+        return info["path"]
+    kind = "lite" if p.get("kind") == "lite" else "full"
+    return firmware_file(probe, protocol, can_speed, str(p.get("version") or ""), kind, process)
 
 
 # --------------------------------------------------------------------------------------
@@ -651,6 +1051,7 @@ def usb_enter_katapult(job, carto, allow_existing, probe=""):
     scripts = os.path.join(KLIPPER_DIR, "scripts")
     if not os.path.isdir(scripts):
         raise JobError("Missing Klipper scripts directory: %s" % scripts)
+    before = set(by_id("katapult"))
     job.log("Entering bootloader (%s) ..." % os.path.basename(carto))
     if job.run([KLIPPY_PY, "-c", "import sys, flash_usb as u; u.enter_bootloader(sys.argv[1])", carto],
                cwd=scripts) != 0:
@@ -660,8 +1061,9 @@ def usb_enter_katapult(job, carto, allow_existing, probe=""):
     serial = re.escape(carto.rsplit("_", 1)[-1])
     for i in range(1, 31):
         time.sleep(1)
-        # Katapult keeps the chip serial: prefer this probe, accept any Katapult device after 5 s
-        found = by_id("katapult.*" + serial) or (by_id("katapult") if i >= 5 else [])
+        # Katapult keeps the chip serial: prefer this probe, accept a newly appeared Katapult device
+        # after 5 s, but never a board that was already waiting in Katapult
+        found = by_id("katapult.*" + serial) or ([d for d in by_id("katapult") if d not in before] if i >= 5 else [])
         if found:
             return found[0]
     raise JobError("No Katapult device appeared after 30 seconds.")
@@ -676,7 +1078,7 @@ def run_flash_tool(job, tool, firmware, args):
 
 def check_link(p):
     probe, protocol, speed = p.get("probe"), p.get("protocol"), str(p.get("can_speed") or "")
-    if probe not in ("v3", "v4") or protocol not in ("USB", "CAN"):
+    if probe not in PROBES or protocol not in ("USB", "CAN"):
         raise JobError("Unknown probe type or connection.")
     if protocol == "CAN" and speed not in ("250000", "500000", "1000000"):
         raise JobError("Unknown CAN speed.")
@@ -685,30 +1087,34 @@ def check_link(p):
 
 def job_flash(job, p):
     probe, protocol, speed = check_link(p)
-    kind = "lite" if p.get("kind") == "lite" else "full"
-    firmware = firmware_file(probe, protocol, speed, str(p.get("version") or ""), kind)
+    firmware = chosen_firmware(p, probe, protocol, speed)
     refuse_while_printing()
     tool = resolve_flash_tool(job)
 
     if protocol == "USB":
-        # A generically named device (6.3.0 firmware) is only used when the page sends it back
-        # after the user confirmed it, and only while it is still plugged in under that name
-        generic = str(p.get("generic_device") or "")
-        if generic:
-            carto = [d for d in by_id(RE_GENERIC_USB)
-                     if is_generic_usb(d) and os.path.basename(d) == os.path.basename(generic)]
+        # The page names the exact device the user confirmed; nothing else may be flashed in its place
+        name = os.path.basename(str(p.get("device") or ""))
+        if name:
+            carto = [d for d in by_id("") if os.path.basename(d) == name]
             if not carto:
-                raise JobError("%s is no longer connected. Nothing was flashed." % os.path.basename(generic))
-            job.log("Flashing the device confirmed as the probe: %s" % carto[0])
+                raise JobError("%s is no longer connected. Nothing was flashed." % name)
+            if probe not in mcu_probes(usb_mcu(name) or "none"):
+                raise JobError("%s does not have a Cartographer %s's processor. Nothing was flashed." % (name, probe.upper()))
+            job.log("Flashing the device you confirmed as the probe: %s" % carto[0])
         else:
             carto = by_id("cartographer")
-        dev = usb_enter_katapult(job, carto[0] if carto else "", bool(p.get("allow_katapult")), probe)
+        if name and re.search("katapult|canboot", name, re.I):
+            dev = carto[0]
+        else:
+            dev = usb_enter_katapult(job, carto[0] if carto else "", bool(p.get("allow_katapult")), probe)
         run_flash_tool(job, tool, firmware, ["-d", dev])
         # The page shows the new serial path (it is what goes in the Klipper config after a CAN -> USB switch)
+        # A custom build may use any USB name, so only its chip serial is certain
+        name = r"^usb-(?!katapult|canboot)" if p.get("custom") else r"^usb-Cartographer(C36)?_"
         found = []
         for _ in range(10):
             time.sleep(1)
-            found = by_id(r"^usb-Cartographer_")
+            found = by_id(name + ".*" + re.escape(chip_serial(dev)))
             if found:
                 break
         job.result = {"device": found[0] if found else ""}
@@ -735,7 +1141,7 @@ def job_deployer(job, p):
     direction "can": the probe is on USB now, deployer goes in through USB Katapult.
     direction "usb": the probe is on CAN now, deployer goes in over the CAN bus."""
     probe = p.get("probe")
-    if probe not in ("v3", "v4"):
+    if probe not in PROBES:
         raise JobError("Unknown probe type.")
     to_usb = p.get("direction") == "usb"
     speed = str(p.get("can_speed") or "")
@@ -758,12 +1164,12 @@ def job_deployer(job, p):
         time.sleep(5)
         job.log("Done. The probe now only answers on USB.")
     else:
-        carto = by_id(r"^usb-Cartographer_")
+        carto = by_id(r"^usb-Cartographer(C36)?_")
         if not carto:
             raise JobError("No Cartographer probe found on USB. Is it connected by USB?")
         named = probe_from_usb_name(carto[0])
-        if named and named != probe:
-            raise JobError("The probe on USB is a Cartographer %s, not a %s." % (named.upper(), probe.upper()))
+        if named and PROBE_MCU[named] != PROBE_MCU[probe]:
+            raise JobError("The probe on USB is not a Cartographer %s: its processor is different." % probe.upper())
         dev = usb_enter_katapult(job, carto[0], False)
         run_flash_tool(job, tool, deployer, ["-d", dev])
         job.log("Giving the deployer a moment to install CAN Katapult - do not unplug yet ...")
@@ -776,8 +1182,7 @@ def job_deployer(job, p):
 def job_dfu(job, p):
     """Write a combined Katapult + Cartographer image to the one device in DFU mode."""
     probe, protocol, speed = check_link(p)
-    kind = "lite" if p.get("kind") == "lite" else "full"
-    firmware = firmware_file(probe, protocol, speed, str(p.get("version") or ""), kind, "DFU")
+    firmware = chosen_firmware(p, probe, protocol, speed, "DFU")
     if shutil.which("dfu-util") is None:
         raise JobError("dfu-util is not installed. Install it on the printer with: sudo apt install dfu-util")
     devices = dfu_devices()
@@ -794,6 +1199,7 @@ def job_dfu(job, p):
                        "Run the command below in a terminal on the printer instead.", "needs_root")
     job.log("Device: %s" % devices[0])
     job.log(" ".join(prefix + cmd))
+    before = set(by_id(""))
     start = len(job.lines)
     code = job.run(prefix + cmd)
     # ":leave" makes some chips drop off the bus before dfu-util reads the final status, which it
@@ -801,16 +1207,21 @@ def job_dfu(job, p):
     if code != 0 and not any("File downloaded successfully" in l for l in job.lines[start:]):
         raise JobError("dfu-util did not finish, so the probe has not been flashed correctly. "
                        "Leave it in DFU mode (or put it back) and try again.")
+    if protocol == "CAN":
+        job.log("The image was written. The probe now talks CAN, so it will not show up on USB.")
+        return
     job.log("The image was written. Waiting for the probe to restart ...")
+    # In DFU mode the probe had no by-id name, so it is the one that was not there before the flash;
+    # any other probe already plugged in is not it. Katapult may show up briefly before the firmware.
     found = []
     for _ in range(10):
         time.sleep(1)
-        found = by_id(r"^usb-(Cartographer|katapult)")
+        found = [d for d in by_id("_" + PROBE_MCU[probe]) if d not in before
+                 and not re.search("katapult|canboot", os.path.basename(d), re.I)]
         if found:
             break
     job.result = {"device": found[0] if found else ""}
-    job.log("The probe is back on USB as %s" % found[0] if found else
-            "No Cartographer device on USB (expected if you flashed CAN firmware).")
+    job.log("The probe is back on USB as %s" % found[0] if found else "The probe has not shown up on USB yet.")
 
 
 def job_plugin_upgrade(job, p):
@@ -833,19 +1244,22 @@ JOBS = {"flash": job_flash, "deployer": job_deployer, "plugin_upgrade": job_plug
 
 def switch_device():
     """USB -> CAN: the probe on USB, its type, its CAN UUID when known, and the CAN speeds on offer."""
-    carto = by_id(r"^usb-Cartographer_")
-    out = {"device": carto[0] if carto else "", "probe": "", "uuid": "",
+    carto = by_id(r"^usb-Cartographer(C36)?_")
+    out = {"device": carto[0] if carto else "", "probe": "", "suggested": "", "uuid": "",
            "speeds": {pr: [sp for sp in ("1000000", "500000", "250000") if deployer_path(pr, sp)]
-                      for pr in ("v3", "v4")}}
+                      for pr in PROBES},
+           "choices": list(PROBES)}
     if carto:
         out["probe"] = probe_from_usb_name(carto[0])
-        if out["probe"] != "v3":  # the Cartographer3D API maps a V4's USB name to its CAN UUID
+        if out["probe"] != "v3":  # the Cartographer3D API maps a V4's or C36's USB name to its CAN UUID
             rec = api_device("%s/q/device_name/%s" % (
                 API_ROOT, urllib.parse.quote(os.path.basename(carto[0]), safe="")))
             uuid = normalize_uuid((rec or {}).get("device_uuid"))
             out["uuid"] = uuid if RE_UUID.match(uuid) else ""
-            if rec is not None and not out["probe"]:
-                out["probe"] = "v4"
+            if rec is not None or out["probe"]:
+                # Only a C36 has a USB name of its own; the user can still correct it
+                out["suggested"] = "c36" if out["probe"] == "c36" else ""
+                out["probe"], out["choices"] = "", SAME_MCU
     return out
 
 
@@ -853,7 +1267,7 @@ def switch_usb_status(probe):
     """CAN -> USB: Katapult devices on USB once the probe has been moved, this probe's processor first."""
     mine = by_id("^usb-katapult_" + PROBE_MCU[probe]) if probe in PROBE_MCU else []
     return {"devices": mine or by_id("katapult"), "matched": bool(mine),
-            "deployers": {pr: bool(deployer_path(pr, "usb")) for pr in ("v3", "v4")}}
+            "deployers": {pr: bool(deployer_path(pr, "usb")) for pr in PROBES}}
 
 
 def can_status(iface, query):
@@ -885,6 +1299,8 @@ def firmware_restart(abort_print):
     st = print_state()
     if not st["reachable"]:
         raise JobError("Moonraker is not reachable. Run FIRMWARE_RESTART from your printer's console.", "moonraker")
+    if st["klipper"] in KLIPPER_SILENT:
+        raise JobError("Klipper is not running or is still connecting to its boards, so it cannot be restarted from here.")
     if st["printing"] and not abort_print:
         raise JobError("A print is in progress (%s). Restarting will abort it." % st["state"], "printing")
     if moonraker("/printer/firmware_restart", method="POST") is None:
@@ -979,11 +1395,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_file(os.path.join(RESOURCES, "%s.%s" % m.groups()), "image/" + m.group(2))
             if url.path == "/api/detect":
                 return self.send_json(detect())
+            if url.path == "/api/devices":
+                return self.send_json(list_devices())
             if url.path == "/api/firmware":
                 probe, protocol, speed = check_link(q)
                 raw, version = plugin_version()
                 process = "DFU" if q.get("process") == "dfu" else "Update"
                 return self.send_json({"versions": firmware_versions(probe, protocol, speed, process),
+                                       "custom": custom_files(probe, protocol, speed, process),
                                        "plugin": {"raw": raw, "version": version}})
             if url.path == "/api/job":
                 if _job is None:
@@ -1005,10 +1424,33 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "%s: %s" % (type(e).__name__, e)}, 500)
         self.send_json({"error": "Not found"}, 404)
 
+    def receive_custom(self, q):
+        """The request body is the firmware file itself."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        try:
+            if length > MAX_CUSTOM:
+                raise JobError("This file is too big to be probe firmware.")
+            data = self.rfile.read(max(0, length))
+            if not data or len(data) != length:
+                raise JobError("The file is empty or did not arrive complete. Try again.")
+            probe, protocol, speed = check_link(q)
+            process = "DFU" if q.get("process") == "dfu" else "Update"
+            return self.send_json(add_custom(q.get("name", ""), data, probe, protocol, speed, process))
+        except JobError as e:
+            return self.send_json({"error": str(e), "code": e.code}, 400)
+        except Exception as e:
+            return self.send_json({"error": "%s: %s" % (type(e).__name__, e)}, 500)
+
     def do_POST(self):
         # The custom header cannot be sent cross-site without a CORS preflight, which is never granted
         if not self.allowed() or self.headers.get("X-Carto-Flasher") != "1":
             return self.send_json({"error": "This page is only available on the local network."}, 403)
+        url = urllib.parse.urlsplit(self.path)
+        if url.path == "/api/custom":
+            return self.receive_custom({k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()})
         try:
             length = int(self.headers.get("Content-Length") or 0)
             p = json.loads(self.rfile.read(min(length, 65536)) or b"{}")
@@ -1016,8 +1458,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             return self.send_json({"error": "Bad request"}, 400)
-        path = urllib.parse.urlsplit(self.path).path
+        path = url.path
         try:
+            if path == "/api/custom/remove":
+                return self.send_json(remove_custom(str(p.get("name") or "")))
             if path == "/api/job/start":
                 fn = JOBS.get(p.get("action"))
                 if fn is None:

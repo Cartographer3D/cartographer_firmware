@@ -4,7 +4,7 @@
 #
 #   ./fw_update.sh                   interactive menu
 #   ./fw_update.sh --update          update the firmware on a probe
-#   ./fw_update.sh --switch-to-can   convert a V4 probe from USB to CAN (formerly v4_switch.sh)
+#   ./fw_update.sh --switch-to-can   convert a probe from USB to CAN (formerly v4_switch.sh)
 
 set -euo pipefail
 
@@ -39,8 +39,11 @@ FWU_CANBUS_FREQUENCY=""
 # Semver parsed from Moonraker mcu_version (e.g. 6.1.0 from "CARTOGRAPHER V4 6.1.0")
 CURRENTFW=""
 DETECTED_PROBE="unknown"
-# When V4: api_usb | api_uuid | moonraker
+# When V4 or C36: api_usb | api_uuid | moonraker | usb_name
 FWU_V4_VIA=""
+# The V4 and the C36 have the same processor; only the running firmware's name tells them apart.
+# "yes" when that name settled it, "no" when the user has to say which one it is.
+FWU_PROBE_NAMED="no"
 # Connection: CAN | USB | unknown (from config; CAN takes precedence over serial)
 FWU_PROTOCOL="unknown"
 # Normalized CAN baud: 250000 | 500000 | 1000000 | empty for USB
@@ -239,6 +242,28 @@ _find_by_id() {
     return 1
 }
 
+# Every /dev/serial/by-id/ path, one per line
+_list_by_id() {
+    local f
+    for f in /dev/serial/by-id/*; do
+        if [[ -e "$f" ]]; then printf '%s\n' "$f"; fi
+    done
+}
+
+# First device with processor $1 that is not in the earlier _list_by_id output $2 and is not in Katapult
+_find_new_by_id() {
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" && $'\n'"$2"$'\n' != *$'\n'"$f"$'\n'* ]] || continue
+        case "${f##*/}" in *[Kk]atapult* | *[Cc]an[Bb]oot*) continue ;; esac
+        if [[ "${f##*/}" == *"_$1"* ]]; then
+            printf '%s' "$f"
+            return 0
+        fi
+    done < <(_list_by_id)
+    return 1
+}
+
 # Firmware 6.3.0 shows up on USB under stock Klipper's name ("usb-Klipper_stm32g431xx_<serial>"),
 # so the name alone cannot tell a Cartographer V4 from any other STM32G431 board. Such a device
 # is offered, but only flashed after the user confirms it is the probe (FWU_GENERIC_USB=yes).
@@ -409,7 +434,8 @@ for path in sys.argv[1:]:
                     current = m.group(1).lower()
                     in_block = has_section = True
                     continue
-                if s.startswith("["):
+                # "=====" ends the config copy in klippy.log; CONFIG_SERIAL=y further on is not a serial
+                if s.startswith(("[", "=====")):
                     in_block = False
                     continue
                 if not in_block or not s or s.startswith("#"):
@@ -564,9 +590,10 @@ offer_firmware_restart() {
 }
 
 detect_probe() {
-    local moon_kind="cartographer" raw re
+    local moon_kind="cartographer" raw="" re
     DETECTED_PROBE="unknown"
     FWU_V4_VIA=""
+    FWU_PROBE_NAMED="no"
     FWU_CANBUS_FREQUENCY=""
     CURRENTFW=""
 
@@ -583,7 +610,7 @@ detect_probe() {
         FWU_GENERIC_USB="yes"
     fi
 
-    # The Cartographer3D API knows every V4 by USB device name or CAN uuid
+    # The Cartographer3D API knows every V4 (and cannot tell a C36 from one) by USB device name or CAN uuid
     if [[ -n "$CARTO_SERIAL" && "$FWU_USB_SCAN" != katapult ]] &&
         query_cartographer_api "${_API_BASE}/$(_urlencode "$(device_name_from_serial_path "$CARTO_SERIAL")")?update=1"; then
         DETECTED_PROBE="v4"
@@ -630,6 +657,26 @@ detect_probe() {
         shopt -u nocasematch
     fi
 
+    # Same processor, different probe: the name of the running firmware decides (V4 5.x was "HT").
+    # V4 6.3.0 names neither, so it stays undecided and the user is asked.
+    if [[ "$DETECTED_PROBE" == v4 ]]; then
+        shopt -s nocasematch
+        re='(^|[^[:alnum:]])(C36|V4|HT)([^[:alnum:]]|$)'
+        if [[ "$raw" =~ $re ]]; then
+            FWU_PROBE_NAMED="yes"
+            if [[ "${BASH_REMATCH[2]}" == c36 ]]; then DETECTED_PROBE="c36"; fi
+        fi
+        shopt -u nocasematch
+    fi
+
+    # C36 firmware also has its own USB name (usb-CartographerC36_...)
+    if [[ "$FWU_PROBE_NAMED" != yes && ("$DETECTED_PROBE" == v4 || "$DETECTED_PROBE" == unknown) ]] &&
+        [[ "$(_probe_from_usb_name "${CARTO_SERIAL##*/}")" == c36 ]]; then
+        DETECTED_PROBE="c36"
+        FWU_PROBE_NAMED="yes"
+        FWU_V4_VIA="c36_usb_name"
+    fi
+
     # CAN vs USB from Klipper config (canbus_uuid wins over serial)
     FWU_PROTOCOL="unknown"
     FWU_CAN_SPEED=""
@@ -673,7 +720,7 @@ detect_cartographer_plugin_version() {
 FWU_PROCESS="Update"
 
 # Read firmware_list.csv once: every FWU_PROCESS row for DETECTED_PROBE / FWU_PROTOCOL / FWU_CAN_SPEED
-# (USB updates are also limited to the Full or Lite build this host needs), newest version first.
+# (on a K1-type host USB updates are limited to the Lite build), newest version first.
 load_firmware_rows() {
     local v k p m last=""
     FW_VER=() FW_KIND=() FW_PATH=() FW_MIN=() FWU_VERSIONS=()
@@ -716,7 +763,7 @@ try:
             if (speed != can_speed) if proto == "CAN" else bool(speed):
                 continue
             lite = g("is_lite").lower() in ("yes", "true", "1", "y")
-            if process != "DFU" and proto == "USB" and lite != (usb_build == "lite"):
+            if process != "DFU" and proto == "USB" and usb_build == "lite" and not lite:
                 continue
             need = vtuple(g("min_plugin_version")) if g("min_plugin_version") else None
             rows.append((
@@ -898,12 +945,21 @@ show_probe_detection() {
     fi
 
     case "$DETECTED_PROBE" in
-        v4)
-            box_row '  V4 detected.'
+        v4 | c36)
+            if [[ "$FWU_PROBE_NAMED" == yes ]]; then
+                if [[ "$FWU_V4_VIA" == c36_usb_name ]]; then
+                    box_row "  C36 detected (from its USB device name)."
+                else
+                    box_row "  ${DETECTED_PROBE^^} detected (from the name of its running firmware)."
+                fi
+            else
+                box_row '  V4 or C36 detected. They have the same processor and the'
+                box_row '  running firmware does not say which; you will be asked.'
+            fi
             case "$FWU_V4_VIA" in
-                moonraker) box_row '  Moonraker reports stm32g431 (typical for V4 on CAN).' ;;
+                moonraker) box_row '  Moonraker reports stm32g431 (V4 or C36).' ;;
                 api_usb) box_row '  Cartographer3D API confirmed this USB device.' ;;
-                usb_name) box_row '  The USB device name reports an STM32G4 (V4).' ;;
+                usb_name) box_row '  The USB device name reports an STM32G4 (V4 or C36).' ;;
                 api_uuid) ;;
                 *) box_row '  Cartographer3D API confirmed registration.' ;;
             esac
@@ -950,7 +1006,7 @@ choose_firmware() {
     box_open 'Firmware recommendation'
     box_row
 
-    if [[ "$DETECTED_PROBE" != v3 && "$DETECTED_PROBE" != v4 ]]; then
+    if ! _known_probe "$DETECTED_PROBE"; then
         box_row '  Probe type is unknown; cannot pick a firmware file yet.'
         box_row
         box_rule
@@ -1099,6 +1155,7 @@ show_flash_selection_summary() {
     case "$DETECTED_PROBE" in
         v3) pv="V3" ;;
         v4) pv="V4" ;;
+        c36) pv="C36" ;;
         *) pv="Unknown" ;;
     esac
     if [[ "$FWU_FW_SELECTED_KIND" == lite ]]; then build="Lite"; else build="Full"; fi
@@ -1297,7 +1354,7 @@ show_thanks_and_optional_stats() {
             ;;
         USB) identifier="$(device_name_from_serial_path "$CARTO_SERIAL")" ;;
     esac
-    [[ "$probe" == v3 || "$probe" == v4 ]] || probe="unknown"
+    _known_probe "$probe" || probe="unknown"
     firmware="${FWU_FW_VERSION_CHOSEN:-unknown}"
     if [[ "$FWU_FW_SELECTED_KIND" == lite ]]; then flavour="Lite"; else flavour="Full"; fi
 
@@ -1364,13 +1421,15 @@ show_thanks_and_optional_stats() {
 # Flow 1: update the firmware on an installed probe
 # ----------------------------------------------------------------------------------------
 
-# A probe flashed from 6.3.0's generic USB name comes back as usb-Cartographer_..., which the
-# serial: line in the Klipper config has to follow.
+# A probe flashed from 6.3.0's generic USB name comes back as usb-Cartographer_..., and a C36 as
+# usb-CartographerC36_..., which the serial: line in the Klipper config has to follow.
 _report_new_usb_name() {
-    local dev="" i
+    local dev="" i serial=""
+    # The chip serial stays the same, so another probe on this host is not mistaken for this one
+    [[ "${CARTO_SERIAL##*/}" == usb-*_* ]] && serial="${CARTO_SERIAL##*_}"
     for ((i = 0; i < 10; i++)); do
         sleep 1
-        dev="$(_find_by_id '^usb-Cartographer_' || true)"
+        dev="$(_find_by_id "^usb-Cartographer(C36)?_.*${serial}" || true)"
         [[ -n "$dev" ]] && break
     done
     [[ -n "$dev" && "$dev" != "$CARTO_SERIAL" ]] || return 0
@@ -1379,6 +1438,21 @@ _report_new_usb_name() {
     echo "  this in [mcu cartographer] / [mcu scanner]:"
     echo "    serial: ${dev}"
     CARTO_SERIAL="$dev"
+}
+
+# Settle V4 or C36 before any firmware is offered. A name found in the running firmware can still be
+# corrected, because a C36 that was flashed with V4 firmware calls itself a V4.
+_confirm_v4_or_c36() {
+    local other="36"
+    if [[ "$FWU_PROBE_NAMED" == yes ]]; then
+        if [[ "$DETECTED_PROBE" == c36 ]]; then other="4"; fi
+        _ask "Press Enter to continue with the ${DETECTED_PROBE^^}, or type ${other} if your probe is a $([[ $other == 4 ]] && echo V4 || echo C36): "
+        if [[ "$REPLY" == "$other" ]]; then
+            if [[ "$other" == 4 ]]; then DETECTED_PROBE="v4"; else DETECTED_PROBE="c36"; fi
+        fi
+    else
+        _ask_v4_or_c36
+    fi
 }
 
 run_update() {
@@ -1391,7 +1465,11 @@ run_update() {
             return
         fi
     fi
-    _pause
+    if [[ "$DETECTED_PROBE" == v4 || "$DETECTED_PROBE" == c36 ]]; then
+        _confirm_v4_or_c36
+    else
+        _pause
+    fi
 
     choose_firmware
     _pause
@@ -1414,7 +1492,9 @@ run_update() {
         echo "Flashing did not complete; see the messages above. Nothing has been reported."
         return 1
     fi
-    if [[ "$FWU_GENERIC_USB" == yes ]]; then _report_new_usb_name; fi
+    if [[ "$FWU_GENERIC_USB" == yes || ("$FWU_PROTOCOL" == USB && "$DETECTED_PROBE" == c36) ]]; then
+        _report_new_usb_name
+    fi
     offer_firmware_restart
     echo ""
     _pause
@@ -1427,8 +1507,8 @@ run_update() {
 # how the probe will be connected; a combined Katapult + Cartographer image is then written.
 # ----------------------------------------------------------------------------------------
 
-# Flash size reported by the DFU device decides V3 (STM32F042, 32 KB) or V4 (STM32G431, 128 KB).
-# Sets FWU_DFU_FLASH_KB and FWU_DFU_GUESS (v3 | v4 | empty). Uses DFU_SUDO.
+# Flash size reported by the DFU device tells a V3 (STM32F042, 32 KB) from a V4 or C36 (STM32G431, 128 KB).
+# Sets FWU_DFU_FLASH_KB and FWU_DFU_GUESS (v3 | g431 | empty). Uses DFU_SUDO.
 _dfu_guess_probe() {
     local out re='/0x08000000/0*([0-9]+)\*0*([0-9]+)K'
     FWU_DFU_FLASH_KB=""
@@ -1439,7 +1519,7 @@ _dfu_guess_probe() {
     if ((FWU_DFU_FLASH_KB <= 32)); then
         FWU_DFU_GUESS="v3"
     elif ((FWU_DFU_FLASH_KB >= 64)); then
-        FWU_DFU_GUESS="v4"
+        FWU_DFU_GUESS="g431"
     fi
 }
 
@@ -1498,7 +1578,10 @@ run_dfu_flash() {
     echo "${C_RED}  Every STM32 board looks the same in DFU mode. Make sure this device is your Cartographer${C_RESET}"
     echo "${C_RED}  probe and not a mainboard or toolhead board.${C_RESET}"
     echo ""
-    if [[ -n "$FWU_DFU_GUESS" ]]; then
+    if [[ "$FWU_DFU_GUESS" == g431 ]]; then
+        echo "  The device reports ${FWU_DFU_FLASH_KB} KB of flash, which matches a Cartographer V4 or C36."
+        _ask_v4_or_c36
+    elif [[ -n "$FWU_DFU_GUESS" ]]; then
         echo "  The device reports ${FWU_DFU_FLASH_KB} KB of flash, which matches a Cartographer ${FWU_DFU_GUESS^^}."
         _ask "  Is this device your Cartographer ${FWU_DFU_GUESS^^}? [y/N] "
         if [[ "$REPLY" != [Yy]* ]]; then
@@ -1508,18 +1591,11 @@ run_dfu_flash() {
         DETECTED_PROBE="$FWU_DFU_GUESS"
     else
         echo "  The probe type could not be read from the device."
-        echo "  Which probe is it?"
-        echo "    3 - Cartographer V3"
-        echo "    4 - Cartographer V4"
-        _ask "  Enter 3 or 4 (anything else stops): "
-        case "$REPLY" in
-            3) DETECTED_PROBE="v3" ;;
-            4) DETECTED_PROBE="v4" ;;
-            *)
-                echo "  Nothing was flashed."
-                return 0
-                ;;
-        esac
+        _ask_probe_type
+    fi
+    if [[ "$DETECTED_PROBE" == unknown ]]; then
+        echo "  Nothing was flashed."
+        return 0
     fi
     echo ""
 
@@ -1589,6 +1665,10 @@ run_dfu_flash() {
     echo ""
     out="$(mktemp)"
     rc=0
+    # The probe has no by-id name in DFU mode: afterwards it is the one that is not in this list
+    local before mcu="stm32g4"
+    before="$(_list_by_id)"
+    if [[ "$DETECTED_PROBE" == v3 ]]; then mcu="stm32f042"; fi
     "${DFU_SUDO[@]}" dfu-util -d 0483:df11 -R -a 0 -s 0x08000000:leave -D "$fw_bin" 2>&1 | tee "$out" || rc=$?
     # ":leave" makes some chips drop off the bus before dfu-util reads the final status, which it
     # reports as an error even though the image is written; trust its own "downloaded" line.
@@ -1601,13 +1681,17 @@ run_dfu_flash() {
     rm -f "$out"
 
     echo ""
-    echo "${C_BOLD}  The image was written. Waiting for the probe to restart ...${C_RESET}"
     dev=""
-    for ((i = 0; i < 10; i++)); do
-        sleep 1
-        dev="$(_find_by_id '^usb-(Cartographer|katapult)' || true)"
-        [[ -n "$dev" ]] && break
-    done
+    if [[ "$FWU_PROTOCOL" == USB ]]; then
+        echo "${C_BOLD}  The image was written. Waiting for the probe to restart ...${C_RESET}"
+        for ((i = 0; i < 10; i++)); do
+            sleep 1
+            dev="$(_find_new_by_id "$mcu" "$before" || true)"
+            [[ -n "$dev" ]] && break
+        done
+    else
+        echo "${C_BOLD}  The image was written.${C_RESET}"
+    fi
     echo ""
     if [[ "$FWU_PROTOCOL" == USB ]]; then
         if [[ -n "$dev" ]]; then
@@ -1638,7 +1722,7 @@ run_dfu_flash() {
 #               3. flash USB firmware through Katapult
 # ----------------------------------------------------------------------------------------
 
-# Katapult deployer for probe $1 (v3 | v4) and target $2 (usb | 1000000 | 500000 | 250000)
+# Katapult deployer for probe $1 (v3 | v4 | c36) and target $2 (usb | 1000000 | 500000 | 250000)
 # -> full path in FWU_DEPLOYER; fails when there is none or the file is missing.
 _deployer_for() {
     local f=""
@@ -1651,16 +1735,22 @@ _deployer_for() {
         v4:1000000) f="v4/katapult-deployer/katapult_deployer_v4_CAN_1M.bin" ;;
         v4:500000) f="v4/katapult-deployer/katapult_deployer_v4_CAN_500K.bin" ;;
         v4:250000) f="v4/katapult-deployer/katapult_deployer_v4_CAN_250K.bin" ;;
+        c36:usb) f="c36/katapult-deployer/katapult_deployer_c36_USB.bin" ;;
+        c36:1000000) f="c36/katapult-deployer/katapult_deployer_c36_CAN_1M.bin" ;;
+        c36:500000) f="c36/katapult-deployer/katapult_deployer_c36_CAN_500K.bin" ;;
+        c36:250000) f="c36/katapult-deployer/katapult_deployer_c36_CAN_250K.bin" ;;
     esac
     FWU_DEPLOYER=""
     [[ -n "$f" && -f "${_FW_ROOT}/${f}" ]] || return 1
     FWU_DEPLOYER="${_FW_ROOT}/${f}"
 }
 
-# Probe type from the MCU in a USB device name: prints v3, v4 or nothing
+# Probe type from a USB device name: prints c36, v3, v4 (which may also be a C36) or nothing
 _probe_from_usb_name() {
     shopt -s nocasematch
-    if [[ "$1" == *stm32f042* ]]; then
+    if [[ "$1" == *CartographerC36_* ]]; then
+        echo c36
+    elif [[ "$1" == *stm32f042* ]]; then
         echo v3
     elif [[ "$1" == *stm32g431* || "$1" == *stm32g474* ]]; then
         echo v4
@@ -1668,15 +1758,32 @@ _probe_from_usb_name() {
     shopt -u nocasematch
 }
 
-# Ask "V3 or V4?" -> DETECTED_PROBE (unknown when the user backs out)
+_known_probe() { [[ "$1" == v3 || "$1" == v4 || "$1" == c36 ]]; }
+
+# Ask "V4 or C36?" -> DETECTED_PROBE (unknown when the user backs out)
+_ask_v4_or_c36() {
+    echo "  The V4 and the C36 have the same processor but need different firmware. Which is yours?"
+    echo "    4  - Cartographer V4"
+    echo "    36 - Cartographer C36"
+    _ask "  Enter 4 or 36 (anything else stops): "
+    case "$REPLY" in
+        4) DETECTED_PROBE="v4" ;;
+        36) DETECTED_PROBE="c36" ;;
+        *) DETECTED_PROBE="unknown" ;;
+    esac
+}
+
+# Ask "V3, V4 or C36?" -> DETECTED_PROBE (unknown when the user backs out)
 _ask_probe_type() {
     echo "  Which probe is it?"
-    echo "    3 - Cartographer V3"
-    echo "    4 - Cartographer V4"
-    _ask "  Enter 3 or 4 (anything else stops): "
+    echo "    3  - Cartographer V3"
+    echo "    4  - Cartographer V4"
+    echo "    36 - Cartographer C36"
+    _ask "  Enter 3, 4 or 36 (anything else stops): "
     case "$REPLY" in
         3) DETECTED_PROBE="v3" ;;
         4) DETECTED_PROBE="v4" ;;
+        36) DETECTED_PROBE="c36" ;;
         *) DETECTED_PROBE="unknown" ;;
     esac
 }
@@ -1735,7 +1842,7 @@ switch_to_can() {
     _clear
     box_open 'Switch a probe from USB to CAN'
     box_row
-    box_text "This converts a Cartographer V3 or V4 that is currently connected over USB to CAN bus firmware."
+    box_text "This converts a Cartographer V3, V4 or C36 that is currently connected over USB to CAN bus firmware."
     box_row
     box_text "Step 1: the Katapult bootloader is replaced with its CAN version, over USB."
     box_text "Step 2: you unplug the probe and re-install it wired for CAN."
@@ -1749,7 +1856,7 @@ switch_to_can() {
     resolve_flash_tools || return 1
 
     echo "Detecting your Cartographer device..."
-    carto="$(_find_by_id '^usb-Cartographer_' || true)"
+    carto="$(_find_by_id '^usb-Cartographer(C36)?_' || true)"
     if [[ -z "$carto" ]]; then
         _err "No Cartographer probe found on USB ports!" "Is the probe connected via USB?"
         return 1
@@ -1759,12 +1866,14 @@ switch_to_can() {
 
     DETECTED_PROBE="$(_probe_from_usb_name "${carto##*/}")"
     if [[ "$DETECTED_PROBE" == v4 ]]; then
-        echo "Please confirm that your probe is a Cartographer V4:"
+        echo "This is a Cartographer V4 or C36. A V4 looks like this:"
         echo ""
         _show_v4_picture
         echo ""
-        _ask "Can you confirm this is a Cartographer V4 probe? (y/n): "
-        [[ "$REPLY" == [Yy]* ]] || DETECTED_PROBE="unknown"
+        _ask_v4_or_c36
+    elif [[ "$DETECTED_PROBE" == c36 ]]; then
+        _ask "The device name says this is a Cartographer C36. Is that right? (y/n): "
+        [[ "$REPLY" == [Yy]* ]] || _ask_v4_or_c36
     elif [[ "$DETECTED_PROBE" == v3 ]]; then
         _ask "The device name says this is a Cartographer V3. Is that right? (y/n): "
         [[ "$REPLY" == [Yy]* ]] || DETECTED_PROBE="unknown"
@@ -1777,8 +1886,8 @@ switch_to_can() {
         return 1
     fi
 
-    # The CAN uuid is derived from the chip serial; the Cartographer3D API maps USB name -> uuid (V4 only)
-    if [[ "$DETECTED_PROBE" == v4 ]]; then
+    # The CAN uuid is derived from the chip serial; the Cartographer3D API maps USB name -> uuid (not for V3)
+    if [[ "$DETECTED_PROBE" != v3 ]]; then
         echo "Querying API for device UUID..."
         re='"device_uuid"[[:space:]]*:[[:space:]]*"([^"]+)"'
         if query_cartographer_api "${_API_BASE}/$(_urlencode "${carto##*/}")" && [[ "$_API_JSON" =~ $re ]]; then
@@ -1898,7 +2007,7 @@ switch_to_usb() {
     _clear
     box_open 'Switch a probe from CAN to USB'
     box_row
-    box_text "This converts a Cartographer V3 or V4 that is currently connected over CAN bus to USB firmware."
+    box_text "This converts a Cartographer V3, V4 or C36 that is currently connected over CAN bus to USB firmware."
     box_row
     box_text "Step 1: the Katapult bootloader is replaced with its USB version, over the CAN bus."
     box_text "Step 2: you disconnect the probe from CAN and connect it with a USB cable."
@@ -1919,7 +2028,9 @@ switch_to_usb() {
     else
         echo "  No canbus_uuid for the probe was found in klippy.log or your config."
     fi
-    if [[ "$DETECTED_PROBE" == v3 || "$DETECTED_PROBE" == v4 ]]; then
+    if [[ "$DETECTED_PROBE" == v4 && "$FWU_PROBE_NAMED" != yes ]]; then
+        _ask_v4_or_c36
+    elif _known_probe "$DETECTED_PROBE"; then
         _ask "  This looks like a Cartographer ${DETECTED_PROBE^^}. Is that right? (y/n): "
         [[ "$REPLY" == [Yy]* ]] || _ask_probe_type
     else
@@ -2036,7 +2147,7 @@ switch_to_usb() {
     CARTO_SERIAL=""
     for ((i = 0; i < 10; i++)); do
         sleep 1
-        CARTO_SERIAL="$(_find_by_id '^usb-Cartographer_' || true)"
+        CARTO_SERIAL="$(_find_by_id '^usb-Cartographer(C36)?_' || true)"
         [[ -n "$CARTO_SERIAL" ]] && break
     done
     CARTO_CANBUS=""
@@ -2058,8 +2169,8 @@ Usage: ${0##*/} [--update | --switch-to-can | --switch-to-usb | --dfu | --web | 
 
   (no option)       ask what to do
   --update          update the firmware on your Cartographer probe
-  --switch-to-can   convert a Cartographer V3 or V4 from USB to CAN
-  --switch-to-usb   convert a Cartographer V3 or V4 from CAN to USB
+  --switch-to-can   convert a Cartographer V3, V4 or C36 from USB to CAN
+  --switch-to-usb   convert a Cartographer V3, V4 or C36 from CAN to USB
   --dfu             recover a probe that is in DFU mode (uses dfu-util)
   --web [options]   do the same from a browser: serves http://<this host>:4000
                     (options are passed to web_flasher.py, e.g. --port 4001)
