@@ -125,6 +125,7 @@
   .chips button[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
   .chips small { font-family: var(--sans); font-size: 12px; font-weight: 500; color: var(--muted); }
   .chips small.new { color: var(--accent-text); font-weight: 600; }
+  .filerow { display: flex; gap: 10px; align-items: stretch; } .filerow > label.dev { flex: 1; min-width: 0; } .filerow > button.btn { align-self: center; }
   .opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
   .opts > label.opt:only-child { max-width: 420px; }
   label.opt { cursor: pointer; display: flex; flex-direction: column; gap: 6px; padding: 16px; border-radius: 12px; background: var(--well); border: 1.5px solid var(--line); }
@@ -245,15 +246,21 @@ const FLOWS = {
 // S.link = what gets flashed: {probe, protocol, can_speed, uuid, identifier}
 let S = {};
 const isSwitch = () => S.flow === "switch" || S.flow === "tousb";
+// S.sel.custom is set when a file the user added is flashed instead of a listed version
+const buildName = () => S.sel.custom ? "Custom file" : S.sel.kind === "lite" ? "Lite" : "Full";
+const toName = () => S.sel.custom ? S.sel.custom.version : S.sel.version;
+const selPath = T => S.sel.custom ? S.sel.path : `${T.fw_root}/${S.sel.path}`;
+const flashChoice = () => S.sel.custom ? { custom: S.sel.custom.name, sha256: S.sel.custom.sha256 } : { version: S.sel.version, kind: S.sel.kind };
 const baud = n => Number(n).toLocaleString("en");
 // Radio cards for "which probe?", each with a photo where there is one
 const PHOTOS = ["v3", "v4", "c36"];
 const probeOpts = (cur, list = ["v3", "v4", "c36"]) => `<div class="opts">${list.map(v => `<label class="opt"><span><input type="radio" name="probe" value="${v}"${cur === v ? " checked" : ""}>Cartographer ${v.toUpperCase()}</span>${PHOTOS.includes(v) ? `<img src="/resources/${v}.webp" alt="Photo of a Cartographer ${v.toUpperCase()} probe" loading="lazy">` : ""}</label>`).join("")}</div>`;
 
 async function api(path, body) {
+  const raw = body instanceof Blob;  // a firmware file is sent as it is, anything else as JSON
   const opt = body === undefined ? {} : {
-    method: "POST", body: JSON.stringify(body),
-    headers: { "Content-Type": "application/json", "X-Carto-Flasher": "1" },
+    method: "POST", body: raw ? body : JSON.stringify(body),
+    headers: { "Content-Type": raw ? "application/octet-stream" : "application/json", "X-Carto-Flasher": "1" },
   };
   let res, data = {};
   try { res = await fetch(path, opt); } catch (e) { throw new Error("The flasher on your printer did not answer. Is it still running?"); }
@@ -323,7 +330,7 @@ function home() {
     ${head("What would you like to do?", "Flash your Cartographer probe straight from the browser. You confirm every step before anything is written to the probe.")}
     <section class="job"><header><h3>Update probe firmware</h3></header>
       <button class="choice main" id="go-update"><span class="ico">${ICON.down}</span>
-        <span><strong>Install a newer or older version</strong><span class="desc">Finds your probe and flashes the version you pick. If it can't find the probe, it lists every device it can see. The connection stays as it is.</span></span>
+        <span><strong>Install a newer or older version</strong><span class="desc">Finds your probe and flashes the version you pick. If it can't find the probe, it lists every device it can see. You can also add your own firmware file. The connection stays as it is.</span></span>
         <span class="cta">Start update</span></button></section>
     <section class="job"><header><h3>Switch protocol</h3><p>Change how the probe talks to your printer. You will need to rewire it part-way through.</p></header>
       <div class="choices">
@@ -481,7 +488,8 @@ async function firmwareStep(step) {
   const L = S.link, title = "Choose firmware";
   show(`${head(title)}<div class="card">${busy("Reading the firmware list…")}</div>`, step);
   let data;
-  try { data = await api(`/api/firmware?probe=${L.probe}&protocol=${L.protocol}&can_speed=${L.can_speed || ""}${S.flow === "dfu" ? "&process=dfu" : ""}`); }
+  const query = `probe=${L.probe}&protocol=${L.protocol}&can_speed=${L.can_speed || ""}${S.flow === "dfu" ? "&process=dfu" : ""}`;
+  try { data = await api("/api/firmware?" + query); }
   catch (e) { show(`${head(title)}${failBox(e, true)}`, step); return on("#retry", () => firmwareStep(step)); }
   const versions = data.versions;
   const what = `Cartographer ${esc(L.probe.toUpperCase())} on ${esc(L.protocol)}${L.can_speed ? " at " + Number(L.can_speed).toLocaleString("en") + " baud" : ""}`;
@@ -489,13 +497,46 @@ async function firmwareStep(step) {
     return show(`${head(title)}${note("warn", `<span>firmware_list.csv has no firmware for a ${what}.</span>`)}`, step);
   }
   S.sel = S.sel || { version: versions[0].version, kind: "full", iface: L.iface || "can0" };
+  // Coming back from the review with a custom file: keep it chosen if it is still there and still fits
+  const files = data.custom;
+  let own = !!S.sel.custom, file = own ? files.find(f => f.name === S.sel.custom.name) : null, fileError = "";
+  S.sel.custom = null;
   if (!versions.some(v => v.version === S.sel.version)) S.sel.version = versions[0].version;
   const blurb = { full: "Best for most Raspberry Pi and PC hosts.", lite: "For slower hosts: Pi 2 class boards, Creality K1 or Qidi, where Full can overload the bus or CPU." };
   const speed = Number(L.can_speed) >= 1e6 ? Number(L.can_speed) / 1e6 + "M" : Number(L.can_speed) / 1e3 + "K";
   const keep = () => { const i = $("#iface", stage); if (i) S.sel.iface = (i.value.trim().toLowerCase().replace(/^(\d+)$/, "can$1")) || "can0"; };
 
+  const upload = async f => {
+    fileError = "";
+    if (!/\.bin$/i.test(f.name)) fileError = "Choose a .bin file.";
+    else if (f.size > 131072) fileError = "This file is too big to be probe firmware.";
+    else {
+      const add = $("#add", stage); add.disabled = true; add.textContent = "Checking the file…";
+      try {
+        const got = await api(`/api/custom?${query}&name=${encodeURIComponent(f.name)}`, f);
+        const at = files.findIndex(x => x.name === got.name);
+        if (at < 0) files.push(got); else files[at] = got;
+        file = got;
+      } catch (e) { fileError = `${f.name}: ${e.message}`; }
+      if (!add.isConnected) return;
+    }
+    redraw(file && !fileError ? "input[name=file]:checked" : "#add");
+  };
+  // Redrawing must not lose the reader's place or the keyboard focus
+  const redraw = sel => { const y = window.scrollY; draw(); window.scrollTo({ top: y }); const el = $(sel, stage); if (el) el.focus({ preventScroll: true }); };
+  const customPanel = () => `<div class="group"><h4>Your firmware file</h4>
+      <p class="muted small">${S.flow === "dfu" ? "A .bin with Katapult and Cartographer firmware combined" : "A .bin built with an 8KiB bootloader offset"}, for a ${what}. It is checked against your probe and kept on the printer.</p>
+      ${files.length ? `<div class="devs">${files.map((f, i) => `<div class="filerow"><label class="dev"><input type="radio" name="file" value="${i}"${f === file ? " checked" : ""}>
+        <span><span class="id">${esc(f.name)}</span><small>${esc(f.version)} · ${(f.size / 1024).toFixed(1)} KB</small></span></label>
+        <button class="btn quiet xs" data-rm="${i}" aria-label="Remove ${esc(f.name)}">Remove</button></div>`).join("")}</div>` : ""}
+      <input type="file" id="pickfile" accept=".bin" hidden>
+      <div class="actions"><button class="btn${files.length ? " quiet" : ""}" id="add">${files.length ? "Add another file" : "Add a file"}</button></div>
+      ${fileError ? note("bad", `<span>${esc(fileError)}</span>`) : ""}
+    </div>`;
+
   const draw = () => {
     const v = versions.find(x => x.version === S.sel.version);
+    const ready = own ? !!file : v.plugin_ok;
     const kinds = Object.keys(v.builds);
     if (!kinds.includes(S.sel.kind)) S.sel.kind = kinds.includes("full") ? "full" : kinds[0];
     const plugin = !v.min_plugin ? `<dd>${esc(data.plugin.raw || "Not found")}</dd>`
@@ -506,35 +547,46 @@ async function firmwareStep(step) {
       <div class="split">
         <section class="card">
           <div class="group"><h4>Version</h4>
-            <div class="chips">${versions.map((x, i) => `<button data-v="${esc(x.version)}" aria-pressed="${x.version === v.version}">${esc(x.version)}${i === 0 ? '<small class="new">Newest</small>' : ""}${x.version === S.current ? "<small>Running now</small>" : ""}</button>`).join("")}</div>
+            <div class="chips">${versions.map((x, i) => `<button data-v="${esc(x.version)}" aria-pressed="${!own && x.version === v.version}">${esc(x.version)}${i === 0 ? '<small class="new">Newest</small>' : ""}${x.version === S.current ? "<small>Running now</small>" : ""}</button>`).join("")}<button id="own" aria-pressed="${own}" style="font-family:var(--sans)">Custom file</button></div>
           </div>
-          <div class="group"><h4>Build</h4>
+          ${own ? customPanel() : `<div class="group"><h4>Build</h4>
             <div class="opts">${kinds.map(k => `<label class="opt"><span><input type="radio" name="kind" value="${k}"${k === S.sel.kind ? " checked" : ""}>${k === "full" ? "Full" : "Lite"}</span><small>${blurb[k]}</small></label>`).join("")}</div>
             ${kinds.length === 1 ? `<p class="muted small">Only a ${kinds[0] === "full" ? "Full" : "Lite"} build exists for this version and connection.</p>` : ""}
-          </div>
+          </div>`}
           ${L.protocol === "CAN" && S.flow !== "dfu" ? `<div class="group"><label for="iface"><h4>CAN interface</h4></label>
             <input type="text" id="iface" value="${esc(S.sel.iface)}" spellcheck="false" autocomplete="off">
             <span class="muted small">Usually can0. Use can1 or can2 if your adapter shows up that way.</span></div>` : ""}
         </section>
         <aside class="card well">
           <h4>Your selection</h4>
-          <div class="jump"><span class="from">${esc(S.current || "?")}</span><span style="color:var(--accent)">${ICON.arrow}</span><span class="to">${esc(v.version)}</span></div>
+          <div class="jump"><span class="from">${esc(S.current || "?")}</span><span style="color:var(--accent)">${ICON.arrow}</span><span class="to"${own ? ' style="font-size:14px;overflow-wrap:anywhere;min-width:0"' : ""}>${esc(own ? file ? file.version : "No file yet" : v.version)}</span></div>
           <dl class="facts" style="font-size:14px;gap:8px 16px">
-            <dt>Build</dt><dd id="sum-kind">${S.sel.kind === "lite" ? "Lite" : "Full"}</dd>
+            <dt>Build</dt><dd id="sum-kind">${own ? "Custom file" : S.sel.kind === "lite" ? "Lite" : "Full"}</dd>
             <dt>Link</dt><dd>${L.protocol === "CAN" ? "CAN, " + speed : "USB"}</dd>
-            <dt>Plugin</dt>${plugin}
+            <dt>Plugin</dt>${own ? `<dd>${esc(data.plugin.raw || "Not found")}</dd>` : plugin}
           </dl>
-          <div class="mono small muted" id="sum-file" style="overflow-wrap:anywhere;padding-top:14px;border-top:1px solid var(--line-soft)">${esc(v.files[S.sel.kind])}</div>
-          ${v.plugin_ok ? "" : `<button class="btn caution wide" id="upgrade">Upgrade the plugin</button>`}
-          <button class="btn wide" id="next"${v.plugin_ok ? "" : " disabled"}>Review</button>
+          <div class="mono small muted" id="sum-file" style="overflow-wrap:anywhere;padding-top:14px;border-top:1px solid var(--line-soft)">${esc(own ? file ? file.name : "Add or choose a file to go on." : v.files[S.sel.kind])}</div>
+          ${own || v.plugin_ok ? "" : `<button class="btn caution wide" id="upgrade">Upgrade the plugin</button>`}
+          <button class="btn wide" id="next"${ready ? "" : " disabled"}>Review</button>
         </aside>
       </div>
-      ${v.plugin_ok ? "" : note("warn", `<span>Firmware ${esc(v.version)} needs cartographer3d-plugin ${esc(v.min_plugin)} or newer. Upgrade the plugin to continue, or pick an older version.</span>`)}`, step);
-    stage.querySelectorAll(".chips button").forEach(b => b.addEventListener("click", () => { keep(); S.sel.version = b.dataset.v; draw(); }));
+      ${own || v.plugin_ok ? "" : note("warn", `<span>Firmware ${esc(v.version)} needs cartographer3d-plugin ${esc(v.min_plugin)} or newer. Upgrade the plugin to continue, or pick an older version.</span>`)}`, step);
+    stage.querySelectorAll(".chips button[data-v]").forEach(b => b.addEventListener("click", () => { keep(); own = false; S.sel.version = b.dataset.v; draw(); }));
+    on("#own", () => { keep(); own = true; redraw("#own"); });
+    on("#add", () => $("#pickfile", stage).click());
+    if (own) $("#pickfile", stage).addEventListener("change", e => { if (e.target.files[0]) { keep(); upload(e.target.files[0]); } });
+    stage.querySelectorAll("input[name=file]").forEach(x => x.addEventListener("change", e => { keep(); file = files[+e.target.value]; fileError = ""; redraw("input[name=file]:checked"); }));
+    stage.querySelectorAll("button[data-rm]").forEach(b => b.addEventListener("click", async () => {
+      const f = files[+b.dataset.rm]; keep(); b.disabled = true;
+      try { await api("/api/custom/remove", { name: f.name }); files.splice(files.indexOf(f), 1); if (file === f) file = null; fileError = ""; }
+      catch (e) { fileError = e.message; }
+      if (b.isConnected) redraw("#add"); }));
     stage.querySelectorAll("input[name=kind]").forEach(r => r.addEventListener("change", e => {
       S.sel.kind = e.target.value; $("#sum-kind", stage).textContent = S.sel.kind === "lite" ? "Lite" : "Full"; $("#sum-file", stage).textContent = v.files[S.sel.kind]; }));
     on("#upgrade", () => { keep(); runJob({ action: "plugin_upgrade" }, step, "Upgrading the Klipper plugin", "Back to firmware", () => firmwareStep(step)); });
-    on("#next", () => { keep(); S.sel.file = v.files[S.sel.kind]; S.sel.path = v.builds[S.sel.kind]; reviewStep(step + 1); });
+    on("#next", () => { keep();
+      if (own) { Object.assign(S.sel, { custom: file, file: file.name, path: file.path }); return reviewStep(step + 1); }
+      S.sel.file = v.files[S.sel.kind]; S.sel.path = v.builds[S.sel.kind]; reviewStep(step + 1); });
   };
   draw();
 }
@@ -544,16 +596,17 @@ async function reviewStep(step) {
   const L = S.link, sw = isSwitch(), tousb = S.flow === "tousb", dfu = S.flow === "dfu", generic = isGeneric(), unproven = isUnproven();
   const doubtful = generic ? S.det.device_name : unproven ? S.picked.name : "";
   const printer = (await refreshPill()) || { printing: false };
+  const own = S.sel.custom;
   show(`
     ${head(sw ? "Check, then replace the bootloader" : "Check, then flash",
            sw ? `This is the point of no easy return: after it, the probe stops answering on ${tousb ? "CAN" : "USB"}.`
               : dfu ? "Nothing has been written yet. This replaces everything on the device, including its bootloader." : "Nothing has been written to the probe yet.")}
     ${printer.printing ? note("warn", `<strong>A print is in progress.</strong><span>Flashing the probe now would ruin it, so flashing is blocked until the print has finished.</span>`) : ""}
     <div class="card">
-      <div class="jump"><span class="from">${esc(S.current || "?")}</span><span style="color:var(--accent)">${ICON.arrow}</span><span class="to">${esc(S.sel.version)}</span></div>
+      <div class="jump"><span class="from">${esc(S.current || "?")}</span><span style="color:var(--accent)">${ICON.arrow}</span><span class="to">${esc(toName())}</span></div>
       <dl class="facts">
         <dt>Probe</dt><dd>Cartographer ${esc(L.probe.toUpperCase())}</dd>
-        <dt>Build</dt><dd>${S.sel.kind === "lite" ? "Lite" : "Full"}</dd>
+        <dt>Build</dt><dd>${buildName()}</dd>
         <dt>File</dt><dd class="mono">${esc(S.sel.file)}</dd>
         <dt>Connection</dt><dd>${L.protocol === "CAN" ? `CAN at ${esc(L.can_speed)} baud${dfu ? "" : ` on <span class="mono">${esc(S.sel.iface)}</span>`}` : "USB"}${sw ? " (after the switch)" : dfu ? " (once flashed)" : ""}</dd>
         ${dfu ? `<dt>Device</dt><dd class="mono">${esc(S.dfuDevice)}</dd><dt>Method</dt><dd>dfu-util, combined Katapult + Cartographer image</dd>` : ""}
@@ -566,13 +619,15 @@ async function reviewStep(step) {
     ${dfu ? note("", `<strong>If something goes wrong</strong><span>Put the probe back in DFU mode and run the recovery again. DFU mode is built into the processor and cannot be overwritten.</span>`)
           : note("", `<strong>If something goes wrong</strong><span>A probe with the wrong firmware can almost always be recovered by putting it in DFU mode and flashing the correct file. Entering DFU can take several attempts and needs a USB cable between this host and the probe.</span>`)}
     ${generic ? genericWarning(S.det.device_name) : unproven ? unprovenWarning(S.picked) : ""}
+    ${own ? note("warn", `<strong>This is a custom file.</strong><span>Its processor, connection and size fit your probe, but Cartographer3D has not tested it and it may need a different version of the Klipper plugin.</span>${own.warnings.map(w => `<span>${esc(w)}</span>`).join("")}`) : ""}
     <label class="check"><input type="checkbox" id="ack">I have read the details above and they match my printer.</label>
     ${doubtful ? `<label class="check"><input type="checkbox" id="ack-generic">I am sure <span class="mono">${esc(doubtful)}</span> is my Cartographer probe, not another board.</label>` : ""}
+    ${own ? `<label class="check"><input type="checkbox" id="ack-custom">I trust this file and it is meant for a Cartographer ${esc(L.probe.toUpperCase())}.</label>` : ""}
     <div class="actions">
       <button class="btn" id="go" disabled>${sw ? "Replace the bootloader" : "Flash firmware"}</button>
       <button class="btn quiet" id="back">Back</button>
     </div>`, step);
-  const acks = [...stage.querySelectorAll("#ack, #ack-generic")];
+  const acks = [...stage.querySelectorAll("#ack, #ack-generic, #ack-custom")];
   acks.forEach(a => a.addEventListener("change", () => { $("#go", stage).disabled = !acks.every(x => x.checked) || printer.printing; }));
   on("#back", () => firmwareStep(step - 1));
   on("#go", () => sw ? deployerStep() : dfu ? dfuFlashStep() : flashStep(false));
@@ -627,11 +682,11 @@ async function runJob(params, step, title, doneLabel, onDone, onFail) {
 
 function flashStep(allowKatapult) {
   const L = S.link, sw = isSwitch();
-  runJob({ action: "flash", probe: L.probe, protocol: L.protocol, can_speed: L.can_speed, version: S.sel.version, kind: S.sel.kind,
+  runJob({ action: "flash", probe: L.probe, protocol: L.protocol, can_speed: L.can_speed, ...flashChoice(),
            can_interface: S.sel.iface, uuid: L.uuid, allow_katapult: allowKatapult,
            // the exact USB device confirmed in the review step, so no other one can be flashed in its place
            device: S.flow !== "update" || L.protocol !== "USB" || allowKatapult ? "" : S.picked ? S.picked.id : /\/by-id\//.test(S.det.serial) ? S.det.serial : "" },
-    sw ? 4 : 2, "Flashing firmware " + S.sel.version, sw ? "Finish" : "Continue", finishStep,
+    sw ? 4 : 2, "Flashing firmware " + toName(), sw ? "Finish" : "Continue", finishStep,
     (e, after) => {
       if (e.code !== "katapult_only") return;
       after.innerHTML = `${note("", `<span>${esc(e.message)} If that device is your probe (for example after an interrupted flash), you can flash it directly.</span>`)}
@@ -649,8 +704,8 @@ async function finishStep(job) {
                    flavour: S.sel.kind === "lite" ? "Lite" : "Full", baudrate: L.protocol === "CAN" ? L.can_speed : "" };
   show(`
     <section class="banner"><span class="tick">${ICON.tick.replace('width="22" height="22"', 'width="28" height="28"')}</span>
-      <div><h2>Firmware ${esc(S.sel.version)} is on the probe</h2>
-      <p>${S.current ? "Updated from " + esc(S.current) + ", " : ""}${S.sel.kind === "lite" ? "Lite" : "Full"} build, over ${esc(L.protocol)}. ${sw ? "One change to your Klipper config is left." : "Klipper needs a firmware restart before it uses it."}</p></div>
+      <div><h2>Firmware ${esc(toName())} is on the probe</h2>
+      <p>${S.current ? "Updated from " + esc(S.current) + ", " : ""}${S.sel.custom ? "Custom" : buildName()} build, over ${esc(L.protocol)}. ${sw ? "One change to your Klipper config is left." : "Klipper needs a firmware restart before it uses it."}</p></div>
     </section>
     ${tousb ? `<section class="card"><h3>Update your Klipper config</h3>
         <p>In the probe's <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section, replace the <code>canbus_uuid:</code> line with:</p>
@@ -661,17 +716,17 @@ async function finishStep(job) {
         ${cmd("canbus_uuid: " + L.uuid)}<p class="muted">Then save and restart Klipper from your printer's interface.</p></section>`
       : `${S.picked ? `<section class="card"><h3>Check your Klipper config</h3>
         <p>The probe was not found from your config, so make sure its <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section has this line before restarting Klipper:</p>
-        ${cmd(L.protocol === "CAN" ? "canbus_uuid: " + L.uuid : "serial: " + (dev || "/dev/serial/by-id/<usb-Cartographer_...>"))}</section>` : (isGeneric() || (S.flow === "update" && L.protocol === "USB" && L.probe === "c36")) && dev && dev !== S.det.serial ? `<section class="card"><h3>Update your Klipper config</h3>
+        ${cmd(L.protocol === "CAN" ? "canbus_uuid: " + L.uuid : "serial: " + (dev || "/dev/serial/by-id/<usb-Cartographer_...>"))}</section>` : (S.sel.custom || isGeneric() || (S.flow === "update" && L.protocol === "USB" && L.probe === "c36")) && dev && dev !== S.det.serial ? `<section class="card"><h3>Update your Klipper config</h3>
         <p>The probe has a new USB name with this firmware. In its <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section, set this before restarting Klipper:</p>
         ${cmd("serial: " + dev)}</section>` : ""}<section class="card" id="restart"><h3>Restart Klipper firmware</h3>${busy("Checking whether the printer is busy…")}</section>`}
-    <section class="card" id="report">
+    ${S.sel.custom ? "" : `<section class="card" id="report">
       <div class="group"><h3>Send an anonymous usage report?</h3>
         <p class="muted">It shows us which firmware, connection and build are common, so support and testing go where they matter. This is everything that would be sent.</p></div>
       <dl class="tiles">${Object.entries(report).filter(([, v]) => v).map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>
       <p class="muted small">No Klipper config, printer name, location or account details. Used for totals only and never sold.</p>
       ${report.identifier ? `<div class="actions"><button class="btn" id="send">Send report</button><button class="btn quiet" id="nosend">Don't send</button></div>`
                           : `<p class="muted">No report is available because the probe's identifier is not known.</p>`}
-    </section>`, step);
+    </section>`}`, step);
   const rep = $("#report", stage);
   on("#nosend", () => { rep.innerHTML = `<h3>Usage report</h3><p class="muted">Report not sent.</p>`; });
   on("#send", async () => {
@@ -782,8 +837,8 @@ async function dfuStep() {
 
 function dfuFlashStep() {
   const L = S.link;
-  runJob({ action: "dfu", probe: L.probe, protocol: L.protocol, can_speed: L.can_speed, version: S.sel.version, kind: S.sel.kind },
-    2, "Writing firmware " + S.sel.version, "Continue", dfuFinish,
+  runJob({ action: "dfu", probe: L.probe, protocol: L.protocol, can_speed: L.can_speed, ...flashChoice() },
+    2, "Writing firmware " + toName(), "Continue", dfuFinish,
     (e, after) => {
       if (e.code !== "needs_root" || !e.result || !e.result.command) return;
       after.innerHTML = `${note("warn", `<span>${esc(e.message)}</span>`)}
@@ -799,8 +854,8 @@ function dfuFinish(job) {
   const speed = Number(L.can_speed).toLocaleString("en");
   show(`
     <section class="banner"><span class="tick">${ICON.tick.replace('width="22" height="22"', 'width="28" height="28"')}</span>
-      <div><h2>Firmware ${esc(S.sel.version)} is on the probe</h2>
-      <p>${S.sel.kind === "lite" ? "Lite" : "Full"} build for ${L.protocol === "CAN" ? "CAN at " + speed + " baud" : "USB"}, with a fresh Katapult bootloader.</p></div>
+      <div><h2>Firmware ${esc(toName())} is on the probe</h2>
+      <p>${S.sel.custom ? "Custom" : buildName()} build for ${L.protocol === "CAN" ? "CAN at " + speed + " baud" : "USB"}, with a fresh Katapult bootloader.</p></div>
     </section>
     ${L.protocol === "USB" ? `
       <section class="card"><h3>Check your Klipper config</h3>
@@ -941,7 +996,7 @@ function moveUsbStep(job) {
     <div class="actions"><button class="btn" id="check">The probe is connected by USB</button></div>
     <section class="card well">
       <h4>To finish by hand instead</h4>
-      ${cmd(`${T.python} ${T.tool} -f ${T.fw_root}/${S.sel.path} -d /dev/serial/by-id/<usb-katapult_...>`)}
+      ${cmd(`${T.python} ${T.tool} -f ${selPath(T)} -d /dev/serial/by-id/<usb-katapult_...>`)}
       <p class="muted small">Run it on the printer once the probe is on USB. <code>ls /dev/serial/by-id/</code> shows its name.</p>
     </section>`, 3);
   on("#check", async () => {
@@ -978,7 +1033,7 @@ function rewireStep(job) {
     <div class="actions"><button class="btn" id="check">The probe is connected by CAN</button></div>
     <section class="card well">
       <h4>To finish by hand instead</h4>
-      ${cmd(`${T.python} ${T.tool} -i ${S.sel.iface} -f ${T.fw_root}/${S.sel.path} -u ${L.uuid || "<canbus uuid>"}`)}
+      ${cmd(`${T.python} ${T.tool} -i ${S.sel.iface} -f ${selPath(T)} -u ${L.uuid || "<canbus uuid>"}`)}
       <p class="muted small">Run it on the printer once the probe is on the CAN bus.</p>
     </section>`, 3);
   on("#check", async () => {

@@ -6,7 +6,7 @@
 
 Standard library only, so it runs with the system python3 on any Klipper host.
 It does the same work as fw_update.sh: finds the probe, picks firmware from
-firmware_list.csv, flashes it with Katapult's flash tool, offers a Klipper
+firmware_list.csv or a .bin file you add, flashes it with Katapult's flash tool, offers a Klipper
 FIRMWARE_RESTART, and can convert a V4 probe from USB to CAN.
 
 The page can flash hardware and restart Klipper, so by default it only answers
@@ -16,6 +16,7 @@ clients on the local network (see --public / --allow-host).
 import argparse
 import csv
 import glob
+import hashlib
 import ipaddress
 import json
 import os
@@ -23,6 +24,7 @@ import re
 import socket
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -30,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -52,6 +55,7 @@ KLIPPY_PY = os.path.join(KLIPPY_ENV, "bin", "python")
 PIP = os.path.join(KLIPPY_ENV, "bin", "pip")
 CSV_PATH = os.path.join(SCRIPT_DIR, "firmware_list.csv")
 FW_ROOT = os.path.join(SCRIPT_DIR, "firmware")
+CUSTOM_DIR = os.path.join(SCRIPT_DIR, "custom-firmware")  # files added from the page; kept out of git
 # Katapult deployers: flashed like firmware, they replace the bootloader with one for another connection
 DEPLOYERS = {
     ("v3", "usb"): "v2-v3/katapult-deployer/katapult-deployer-usb.bin",
@@ -759,6 +763,167 @@ def firmware_file(probe, protocol, can_speed, version, kind, process="Update"):
 
 
 # --------------------------------------------------------------------------------------
+# Custom firmware: .bin files the user adds from the page
+# --------------------------------------------------------------------------------------
+
+FLASH_BASE = 0x08000000
+APP_OFFSET = 0x2000  # Katapult owns the first 8 KiB on every probe
+PROBE_FLASH = {"v3": 32 * 1024, "v4": 128 * 1024, "c36": 128 * 1024}
+MAX_CUSTOM = max(PROBE_FLASH.values())
+RE_CUSTOM = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+-]{0,95}\.bin")
+
+
+def klipper_dictionary(data):
+    """The data dictionary Klipper compresses into every build (version, processor, pins), or {}."""
+    for m in re.finditer(rb"\x78[\x01\x5e\x9c\xda]", data):
+        try:
+            d = json.loads(zlib.decompressobj().decompress(data[m.start():], 1 << 20))
+        except (zlib.error, ValueError):
+            continue
+        if isinstance(d, dict) and isinstance(d.get("config"), dict):
+            return d
+    return {}
+
+
+def starts_at(data, offset):
+    """True if a program built to run from this flash offset starts there (valid stack and reset vector)."""
+    if len(data) < offset + 8:
+        return False
+    stack, reset = struct.unpack_from("<II", data, offset)
+    return (0x20000000 < stack <= 0x20020000 and reset & 1 == 1
+            and FLASH_BASE + offset <= reset < FLASH_BASE + MAX_CUSTOM)
+
+
+def check_custom(data, probe, protocol, can_speed, process="Update"):
+    """(version, warnings) of a custom file that fits this probe and link; JobError says why one does not."""
+    dfu = process == "DFU"
+    if len(data) > PROBE_FLASH[probe] - (0 if dfu else APP_OFFSET):
+        raise JobError("This file is too big for a Cartographer %s." % probe.upper())
+    # A combined image runs from the start of flash; firmware for an update runs from after Katapult
+    combined = (starts_at(data, 0) and struct.unpack_from("<I", data, 4)[0] < FLASH_BASE + APP_OFFSET
+                and starts_at(data, APP_OFFSET))
+    app = starts_at(data, APP_OFFSET if combined else 0)
+    info = klipper_dictionary(data)
+    config = info.get("config", {})
+    if not app or not info:
+        raise JobError("This is not Cartographer firmware: no Klipper firmware was found in it. "
+                       "Bootloader and deployer files cannot be flashed here.")
+    if dfu and not combined:
+        raise JobError("This file has no Katapult bootloader in it. DFU recovery needs a combined "
+                       "Katapult + Cartographer image.")
+    if not dfu and combined:
+        raise JobError("This is a combined Katapult + Cartographer image, which only DFU recovery can flash. "
+                       "Use the file without Katapult.")
+    if not dfu and struct.unpack_from("<I", data, 4)[0] < FLASH_BASE + APP_OFFSET:
+        raise JobError("This firmware was not built for use with Katapult. Build it with an 8KiB bootloader offset.")
+    mcu = str(config.get("MCU") or "").lower()
+    if not mcu.startswith(PROBE_MCU[probe]):
+        raise JobError("This firmware is for another processor (%s), not a Cartographer %s."
+                       % (re.sub(r"[^a-z0-9]", "", mcu)[:20] or "unknown", probe.upper()))
+    speed = config.get("CANBUS_FREQUENCY")
+    built_for = "CAN at %s baud" % speed if speed else "USB"
+    if bool(speed) != (protocol == "CAN") or (speed and str(speed) != can_speed):
+        raise JobError("This firmware is built for %s, but the probe needs %s." % (
+            built_for, "CAN at %s baud" % can_speed if protocol == "CAN" else "USB"))
+    if "CANBUS_BRIDGE" in config or (speed and "RESERVE_PINS_USB" in config):
+        raise JobError("This is USB to CAN bridge firmware, not probe firmware.")
+
+    version = "".join(c for c in str(info.get("version") or "") if c.isprintable()).strip()[:60]
+    named = probe_from_fw_name(version)
+    if named and probe in SAME_MCU and named != probe:
+        raise JobError("This firmware calls itself %s, which is for a Cartographer %s, not a %s."
+                       % (version, named.upper(), probe.upper()))
+    warnings = []
+    if "cartographer" not in version.lower():
+        warnings.append("It does not call itself Cartographer firmware. Klipper firmware for another board "
+                        "with this processor looks the same from here.")
+    elif probe in SAME_MCU and not named:
+        warnings.append("It does not say whether it is for a V4 or a C36. They need different firmware.")
+    if USB_BUILD == "lite" and protocol == "USB" and "lite" not in version.lower():
+        warnings.append("It does not call itself a Lite build. This printer is too slow for a Full build over USB.")
+    return version or "unnamed", warnings
+
+
+def custom_path(name):
+    if not RE_CUSTOM.fullmatch(name):
+        raise JobError("That is not a custom firmware file name.")
+    return os.path.join(CUSTOM_DIR, name)
+
+
+def describe_custom(name, data, probe, protocol, can_speed, process):
+    version, warnings = check_custom(data, probe, protocol, can_speed, process)
+    return {"name": name, "version": version, "warnings": warnings, "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(), "path": custom_path(name)}
+
+
+def read_custom(name):
+    try:
+        with open(custom_path(name), "rb") as f:
+            return f.read(MAX_CUSTOM + 1)
+    except OSError:
+        raise JobError("The custom file %s is no longer on the printer. Add it again." % name)
+
+
+def custom_files(probe, protocol, can_speed, process):
+    """Files added earlier that fit this probe and link."""
+    out = []
+    try:
+        names = sorted(n for n in os.listdir(CUSTOM_DIR) if RE_CUSTOM.fullmatch(n))
+    except OSError:
+        return out
+    for name in names:
+        try:
+            out.append(describe_custom(name, read_custom(name), probe, protocol, can_speed, process))
+        except JobError:
+            continue
+    return out
+
+
+def add_custom(name, data, probe, protocol, can_speed, process):
+    """Check an uploaded file and keep it. A file of the same name is replaced."""
+    if not name.lower().endswith(".bin"):
+        raise JobError("Choose a .bin file.")
+    stem = re.sub(r"[^A-Za-z0-9._+-]+", "_", name[:-4]).lstrip(".+-")[:90] or "firmware"
+    info = describe_custom(stem + ".bin", data, probe, protocol, can_speed, process)
+    try:
+        os.makedirs(CUSTOM_DIR, exist_ok=True)
+        with open(os.path.join(CUSTOM_DIR, ".gitignore"), "w") as f:
+            f.write("*\n")
+        part = info["path"] + ".%d.part" % threading.get_ident()
+        with open(part, "wb") as f:
+            f.write(data)
+        os.replace(part, info["path"])
+    except OSError as e:
+        raise JobError("The file could not be saved on the printer: %s" % (e.strerror or e))
+    return info
+
+
+def remove_custom(name):
+    path = custom_path(name)
+    if _job is not None and _job.state == "running":
+        raise JobError("Wait for the running action to finish first.", "busy")
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise JobError("The file could not be removed: %s" % (e.strerror or e))
+    return {"removed": name}
+
+
+def chosen_firmware(p, probe, protocol, can_speed, process="Update"):
+    """Path of the file to flash: a listed version, or the exact custom file the user reviewed."""
+    if p.get("custom"):
+        name = str(p["custom"])
+        info = describe_custom(name, read_custom(name), probe, protocol, can_speed, process)
+        if info["sha256"] != p.get("sha256"):
+            raise JobError("%s has changed since you reviewed it. Nothing was flashed. Choose it again." % name)
+        return info["path"]
+    kind = "lite" if p.get("kind") == "lite" else "full"
+    return firmware_file(probe, protocol, can_speed, str(p.get("version") or ""), kind, process)
+
+
+# --------------------------------------------------------------------------------------
 # Jobs: one long-running action at a time, with a log the page polls
 # --------------------------------------------------------------------------------------
 
@@ -922,8 +1087,7 @@ def check_link(p):
 
 def job_flash(job, p):
     probe, protocol, speed = check_link(p)
-    kind = "lite" if p.get("kind") == "lite" else "full"
-    firmware = firmware_file(probe, protocol, speed, str(p.get("version") or ""), kind)
+    firmware = chosen_firmware(p, probe, protocol, speed)
     refuse_while_printing()
     tool = resolve_flash_tool(job)
 
@@ -945,10 +1109,12 @@ def job_flash(job, p):
             dev = usb_enter_katapult(job, carto[0] if carto else "", bool(p.get("allow_katapult")), probe)
         run_flash_tool(job, tool, firmware, ["-d", dev])
         # The page shows the new serial path (it is what goes in the Klipper config after a CAN -> USB switch)
+        # A custom build may use any USB name, so only its chip serial is certain
+        name = r"^usb-(?!katapult|canboot)" if p.get("custom") else r"^usb-Cartographer(C36)?_"
         found = []
         for _ in range(10):
             time.sleep(1)
-            found = by_id(r"^usb-Cartographer(C36)?_.*" + re.escape(chip_serial(dev)))
+            found = by_id(name + ".*" + re.escape(chip_serial(dev)))
             if found:
                 break
         job.result = {"device": found[0] if found else ""}
@@ -1016,8 +1182,7 @@ def job_deployer(job, p):
 def job_dfu(job, p):
     """Write a combined Katapult + Cartographer image to the one device in DFU mode."""
     probe, protocol, speed = check_link(p)
-    kind = "lite" if p.get("kind") == "lite" else "full"
-    firmware = firmware_file(probe, protocol, speed, str(p.get("version") or ""), kind, "DFU")
+    firmware = chosen_firmware(p, probe, protocol, speed, "DFU")
     if shutil.which("dfu-util") is None:
         raise JobError("dfu-util is not installed. Install it on the printer with: sudo apt install dfu-util")
     devices = dfu_devices()
@@ -1237,6 +1402,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw, version = plugin_version()
                 process = "DFU" if q.get("process") == "dfu" else "Update"
                 return self.send_json({"versions": firmware_versions(probe, protocol, speed, process),
+                                       "custom": custom_files(probe, protocol, speed, process),
                                        "plugin": {"raw": raw, "version": version}})
             if url.path == "/api/job":
                 if _job is None:
@@ -1258,10 +1424,33 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "%s: %s" % (type(e).__name__, e)}, 500)
         self.send_json({"error": "Not found"}, 404)
 
+    def receive_custom(self, q):
+        """The request body is the firmware file itself."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        try:
+            if length > MAX_CUSTOM:
+                raise JobError("This file is too big to be probe firmware.")
+            data = self.rfile.read(max(0, length))
+            if not data or len(data) != length:
+                raise JobError("The file is empty or did not arrive complete. Try again.")
+            probe, protocol, speed = check_link(q)
+            process = "DFU" if q.get("process") == "dfu" else "Update"
+            return self.send_json(add_custom(q.get("name", ""), data, probe, protocol, speed, process))
+        except JobError as e:
+            return self.send_json({"error": str(e), "code": e.code}, 400)
+        except Exception as e:
+            return self.send_json({"error": "%s: %s" % (type(e).__name__, e)}, 500)
+
     def do_POST(self):
         # The custom header cannot be sent cross-site without a CORS preflight, which is never granted
         if not self.allowed() or self.headers.get("X-Carto-Flasher") != "1":
             return self.send_json({"error": "This page is only available on the local network."}, 403)
+        url = urllib.parse.urlsplit(self.path)
+        if url.path == "/api/custom":
+            return self.receive_custom({k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()})
         try:
             length = int(self.headers.get("Content-Length") or 0)
             p = json.loads(self.rfile.read(min(length, 65536)) or b"{}")
@@ -1269,8 +1458,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             return self.send_json({"error": "Bad request"}, 400)
-        path = urllib.parse.urlsplit(self.path).path
+        path = url.path
         try:
+            if path == "/api/custom/remove":
+                return self.send_json(remove_custom(str(p.get("name") or "")))
             if path == "/api/job/start":
                 fn = JOBS.get(p.get("action"))
                 if fn is None:
