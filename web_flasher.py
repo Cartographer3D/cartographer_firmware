@@ -61,18 +61,33 @@ DEPLOYERS = {
     ("v4", "1000000"): "v4/katapult-deployer/katapult_deployer_v4_CAN_1M.bin",
     ("v4", "500000"): "v4/katapult-deployer/katapult_deployer_v4_CAN_500K.bin",
     ("v4", "250000"): "v4/katapult-deployer/katapult_deployer_v4_CAN_250K.bin",
+    ("c36", "usb"): "c36/katapult-deployer/katapult_deployer_c36_USB.bin",
+    ("c36", "1000000"): "c36/katapult-deployer/katapult_deployer_c36_CAN_1M.bin",
+    ("c36", "500000"): "c36/katapult-deployer/katapult_deployer_c36_CAN_500K.bin",
+    ("c36", "250000"): "c36/katapult-deployer/katapult_deployer_c36_CAN_250K.bin",
 }
-PROBE_MCU = {"v3": "stm32f042", "v4": "stm32g4"}
+PROBES = ("v3", "v4", "c36")
+PROBE_MCU = {"v3": "stm32f042", "v4": "stm32g4", "c36": "stm32g4"}
+# Same processor, so nothing but the name of the running firmware tells these apart
+SAME_MCU = ["v4", "c36"]
+
+
+def probe_from_fw_name(name):
+    """v4 or c36 when a V4-type probe's firmware says which it is, else "". V4 5.x was called "HT";
+    V4 6.3.0 names neither, so the user has to choose."""
+    m = re.search(r"\b(C36|V4|HT)\b", name or "", re.I)
+    return "" if not m else "c36" if m.group(1).lower() == "c36" else "v4"
 
 
 def deployer_path(probe, target):
-    """Full path of the deployer for probe (v3 | v4) and target (usb | CAN speed), or "" if missing."""
+    """Full path of the deployer for probe (v3 | v4 | c36) and target (usb | CAN speed), or "" if missing."""
     rel = DEPLOYERS.get((probe, target))
     path = os.path.join(FW_ROOT, rel) if rel else ""
     return path if path and os.path.isfile(path) else ""
 
 
 def probe_from_usb_name(name):
+    """v3 or v4 from the processor in a USB device name; "v4" may also be a C36."""
     low = os.path.basename(name or "").lower()
     if "stm32f042" in low:
         return "v3"
@@ -318,24 +333,28 @@ def dfu_status():
     """What the DFU recovery page needs: the device, a guess at the probe type, and the images on offer."""
     devices = dfu_devices()
     installed = shutil.which("dfu-util") is not None
-    flash_kb, guess, prefix = 0, "", []
+    flash_kb, guess, prefix, choices = 0, "", [], list(PROBES)
     if installed and len(devices) == 1:
         prefix = dfu_prefix(devices[0])
         try:
             out = subprocess.run((prefix or []) + ["dfu-util", "-l"], capture_output=True, text=True, timeout=15).stdout
         except Exception:
             out = ""
-        # V3 is an STM32F042 (32 KB of flash), V4 an STM32G431 (128 KB)
+        # V3 is an STM32F042 (32 KB of flash), V4 and C36 an STM32G431 (128 KB)
         m = re.search(r"/0x08000000/0*(\d+)\*0*(\d+)K", out)
         if m:
             flash_kb = int(m.group(1)) * int(m.group(2))
-            guess = "v3" if flash_kb <= 32 else "v4" if flash_kb >= 64 else ""
+            if flash_kb <= 32:
+                guess = "v3"
+            elif flash_kb >= 64:
+                choices = SAME_MCU
     links = {}
-    for probe in ("v3", "v4"):
+    for probe in PROBES:
         links[probe] = [{"protocol": pr, "can_speed": sp}
                         for pr, sp in (("USB", ""), ("CAN", "1000000"), ("CAN", "500000"), ("CAN", "250000"))
                         if firmware_versions(probe, pr, sp, "DFU")]
     return {"installed": installed, "devices": devices, "flash_kb": flash_kb, "guess": guess,
+            "choices": choices,
             "needs_root": prefix is None, "links": links}
 
 
@@ -415,9 +434,10 @@ def detect():
     m = re.search(r'"CANBUS_FREQUENCY"\s*:\s*(\d+)', blob)
     if m:
         freq = m.group(1)
-    current = ""
+    current = fw_name = ""
     m = re.search(r'"mcu_version"\s*:\s*"([^"]*)"', blob)
     if m:
+        fw_name = m.group(1)
         v = re.search(r"\d+\.\d+\.\d+", m.group(1)) or re.search(r"\d+\.\d+", m.group(1))
         current = v.group(0) if v else ""
 
@@ -435,6 +455,12 @@ def detect():
         elif "stm32g431" in name or "stm32g474" in name:
             probe, via = "v4", "usb_name"
 
+    # choices: what the page lets the user pick from; probe_named: the firmware itself said which
+    choices, named = [], ""
+    if probe == "v4":
+        choices, named = SAME_MCU, probe_from_fw_name(fw_name)
+        probe = named or probe
+
     protocol, can_speed, assumed = "unknown", "", False
     if ident["canbus"]:
         protocol = "CAN"
@@ -447,7 +473,7 @@ def detect():
 
     raw, triplet = plugin_version()
     return {
-        "probe": probe, "via": via, "protocol": protocol,
+        "probe": probe, "choices": choices, "probe_named": bool(named), "via": via, "protocol": protocol,
         "can_speed": can_speed, "can_speed_assumed": assumed,
         "canbus_uuid": normalize_uuid(ident["canbus"]), "serial": ident["serial"],
         "device_name": device_name(ident["serial"]),
@@ -676,7 +702,7 @@ def run_flash_tool(job, tool, firmware, args):
 
 def check_link(p):
     probe, protocol, speed = p.get("probe"), p.get("protocol"), str(p.get("can_speed") or "")
-    if probe not in ("v3", "v4") or protocol not in ("USB", "CAN"):
+    if probe not in PROBES or protocol not in ("USB", "CAN"):
         raise JobError("Unknown probe type or connection.")
     if protocol == "CAN" and speed not in ("250000", "500000", "1000000"):
         raise JobError("Unknown CAN speed.")
@@ -735,7 +761,7 @@ def job_deployer(job, p):
     direction "can": the probe is on USB now, deployer goes in through USB Katapult.
     direction "usb": the probe is on CAN now, deployer goes in over the CAN bus."""
     probe = p.get("probe")
-    if probe not in ("v3", "v4"):
+    if probe not in PROBES:
         raise JobError("Unknown probe type.")
     to_usb = p.get("direction") == "usb"
     speed = str(p.get("can_speed") or "")
@@ -762,8 +788,8 @@ def job_deployer(job, p):
         if not carto:
             raise JobError("No Cartographer probe found on USB. Is it connected by USB?")
         named = probe_from_usb_name(carto[0])
-        if named and named != probe:
-            raise JobError("The probe on USB is a Cartographer %s, not a %s." % (named.upper(), probe.upper()))
+        if named and PROBE_MCU[named] != PROBE_MCU[probe]:
+            raise JobError("The probe on USB is not a Cartographer %s: its processor is different." % probe.upper())
         dev = usb_enter_katapult(job, carto[0], False)
         run_flash_tool(job, tool, deployer, ["-d", dev])
         job.log("Giving the deployer a moment to install CAN Katapult - do not unplug yet ...")
@@ -836,16 +862,17 @@ def switch_device():
     carto = by_id(r"^usb-Cartographer_")
     out = {"device": carto[0] if carto else "", "probe": "", "uuid": "",
            "speeds": {pr: [sp for sp in ("1000000", "500000", "250000") if deployer_path(pr, sp)]
-                      for pr in ("v3", "v4")}}
+                      for pr in PROBES},
+           "choices": list(PROBES)}
     if carto:
         out["probe"] = probe_from_usb_name(carto[0])
-        if out["probe"] != "v3":  # the Cartographer3D API maps a V4's USB name to its CAN UUID
+        if out["probe"] != "v3":  # the Cartographer3D API maps a V4's or C36's USB name to its CAN UUID
             rec = api_device("%s/q/device_name/%s" % (
                 API_ROOT, urllib.parse.quote(os.path.basename(carto[0]), safe="")))
             uuid = normalize_uuid((rec or {}).get("device_uuid"))
             out["uuid"] = uuid if RE_UUID.match(uuid) else ""
-            if rec is not None and not out["probe"]:
-                out["probe"] = "v4"
+            if rec is not None or out["probe"]:
+                out["probe"], out["choices"] = "", SAME_MCU  # the USB name cannot tell V4 from C36
     return out
 
 
@@ -853,7 +880,7 @@ def switch_usb_status(probe):
     """CAN -> USB: Katapult devices on USB once the probe has been moved, this probe's processor first."""
     mine = by_id("^usb-katapult_" + PROBE_MCU[probe]) if probe in PROBE_MCU else []
     return {"devices": mine or by_id("katapult"), "matched": bool(mine),
-            "deployers": {pr: bool(deployer_path(pr, "usb")) for pr in ("v3", "v4")}}
+            "deployers": {pr: bool(deployer_path(pr, "usb")) for pr in PROBES}}
 
 
 def can_status(iface, query):
