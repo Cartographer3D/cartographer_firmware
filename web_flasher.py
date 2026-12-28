@@ -30,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -271,7 +272,8 @@ def gather_identity():
                         current = m.group(1).lower()
                         in_block = seen = True
                         continue
-                    if s.startswith("["):
+                    # "=====" ends the config copy in klippy.log; CONFIG_SERIAL=y further on is not a serial
+                    if s.startswith(("[", "=====")):
                         in_block = False
                         continue
                     if not in_block or not s or s.startswith("#"):
@@ -394,6 +396,173 @@ def api_device(url):
         return {}
 
 
+RE_USB_MCU = re.compile(r"_((?:stm32|rp2|sam|lpc|at)[a-z0-9]*)_([0-9a-z]+)", re.I)
+
+
+def usb_mcu(name):
+    """Processor named in a Klipper or Katapult by-id name, else ""."""
+    m = RE_USB_MCU.search(os.path.basename(name or ""))
+    return m.group(1).lower() if m else ""
+
+
+def mcu_probes(mcu):
+    """The probes that use this processor. Every probe while it is not known."""
+    return [p for p in PROBES if mcu.startswith(PROBE_MCU[p])] if mcu else list(PROBES)
+
+
+def api_check(kind, ident):
+    """Look a device up in the Cartographer3D API: (True | False | None if it did not answer, record).
+    The API files USB probes under their Cartographer name only, so a probe that now calls itself
+    Klipper or Katapult is looked up by its processor and chip serial under that name."""
+    if kind == "usb":
+        m = RE_USB_MCU.search(os.path.basename(ident))
+        if not m:
+            return False, {}
+        serial = m.group(2)
+        url = "%s/q/device_name/usb-Cartographer_%s_%s-if00" % (API_ROOT, m.group(1).lower(), serial)
+        same = lambda rec: serial.lower() in str(rec.get("device_name")).lower()
+    else:
+        url = "%s/q/uuid/%s" % (API_ROOT, ident)
+        same = lambda rec: normalize_uuid(rec.get("device_uuid")) == ident
+    status, body = http_request(url, timeout=10)
+    if status == 404:
+        return False, {}
+    try:
+        rec = json.loads(body) if status == 200 else None
+    except ValueError:
+        rec = None
+    if not isinstance(rec, dict):
+        return None, {}
+    return (True, rec) if same(rec) else (False, {})
+
+
+def config_mcus():
+    """Every [mcu] section with a serial or canbus_uuid: {section, serial, uuid, iface}."""
+    def read(path):
+        out, cur = [], None
+        try:
+            with open(path, "r", errors="replace") as fh:
+                for line in fh:
+                    s = line.split("#")[0].strip()
+                    if s.startswith("====="):  # end of the config copy in klippy.log
+                        cur = None
+                        continue
+                    if s.startswith("["):
+                        m = re.match(r"\[(mcu(?:\s+[^\]]+)?)\]", s, re.I)
+                        cur = {"section": " ".join(m.group(1).split()), "serial": "", "uuid": "", "iface": ""} if m else None
+                        if cur:
+                            out.append(cur)
+                        continue
+                    m = re.match(r"(serial|canbus_uuid|canbus_interface)\s*[:=]\s*(\S+)", s) if cur else None
+                    if m:
+                        key = {"canbus_uuid": "uuid", "canbus_interface": "iface"}.get(m.group(1), "serial")
+                        cur[key] = normalize_uuid(m.group(2)) if key == "uuid" else m.group(2)
+        except OSError:
+            pass
+        return [c for c in out if c["serial"] or c["uuid"]]
+
+    found = [c for path in collect_config_files() for c in read(path)]
+    if not found:  # an unusual config layout: Klipper copies its whole config into the log
+        log = find_klippy_log()
+        found = read(log) if log else []
+    return found
+
+
+def can_interfaces():
+    """{name: bus speed as text, or ""} for every CAN interface of this host."""
+    out = {}
+    for path in sorted(glob.glob("/sys/class/net/*/type")):
+        try:
+            with open(path) as f:
+                if f.read().strip() != "280":  # ARPHRD_CAN
+                    continue
+        except OSError:
+            continue
+        name, speed = path.split("/")[-2], ""
+        try:
+            text = subprocess.run(["ip", "-d", "link", "show", name], capture_output=True, text=True, timeout=5).stdout
+            m = re.search(r"\bbitrate (\d+)", text)
+            speed = m.group(1) if m and m.group(1) in ("250000", "500000", "1000000") else ""
+        except Exception:
+            pass
+        out[name] = speed
+    return out
+
+
+def list_devices():
+    """Everything on USB and CAN that might be the probe, for when detection does not find it.
+    rank: "match" (in the Cartographer3D API), "likely" (its name, firmware or config section says so),
+    "unknown", or "no" (it cannot be one: another processor, or the printer's main board)."""
+    mcus = config_mcus()
+    names = sorted({c["section"] for c in mcus})
+    res = moonraker("/printer/objects/query?" + "&".join(urllib.parse.quote(n) for n in names)) if names else None
+    status = (res or {}).get("status") or {}
+    ifaces = can_interfaces()
+    printing = print_state()["printing"]
+
+    devices = []
+    for path in by_id(""):
+        name = os.path.basename(path)
+        serial = RE_USB_MCU.search(name)
+        cfg = next((c for c in mcus if c["serial"] and (
+            os.path.realpath(c["serial"]) == os.path.realpath(path)
+            or (serial and serial.group(2).lower() in c["serial"].lower()))), None)
+        low = name.lower()
+        app = next((a for k, a in (("katapult", "Katapult"), ("canboot", "Katapult"), ("cartographer", "Cartographer"),
+                                   ("klipper", "Klipper")) if k in low), "")
+        devices.append({"kind": "usb", "id": path, "name": name, "app": app, "iface": "", "can_speed": "",
+                        "section": cfg["section"] if cfg else "", "mcu": usb_mcu(name)})
+
+    nodes, notes = {}, []
+    for iface, speed in ifaces.items():
+        if printing:
+            notes.append("%s was not searched because a print is in progress." % iface)
+            continue
+        found = can_status(iface, True)
+        if not found["up"]:
+            notes.append("%s is not up, so it was not searched." % iface)
+        for n in found["nodes"]:
+            nodes[n["uuid"]] = {"iface": iface, "can_speed": speed, "app": n["app"], "section": ""}
+    for c in mcus:  # devices Klipper is already talking to do not answer a bus search
+        if RE_UUID.match(c["uuid"]):
+            iface = c["iface"] or "can0"
+            node = nodes.setdefault(c["uuid"], {"iface": iface, "can_speed": ifaces.get(iface, ""), "app": "", "section": ""})
+            node["section"] = c["section"]
+    for uuid, n in sorted(nodes.items()):
+        devices.append(dict(n, kind="can", id=uuid, name=uuid, mcu=""))
+
+    for d in devices:
+        info = status.get(d["section"]) or {}
+        const = info.get("mcu_constants") or {}
+        d["mcu"] = d["mcu"] or str(const.get("MCU") or "").lower()
+        d["firmware"] = str(info.get("mcu_version") or "")
+        if d["kind"] == "can" and str(const.get("CANBUS_FREQUENCY")) in ("250000", "500000", "1000000"):
+            d["can_speed"] = str(const["CANBUS_FREQUENCY"])
+
+    def judge(d):
+        possible = bool(mcu_probes(d["mcu"])) and (d["kind"] == "can" or bool(d["mcu"]))
+        d["api"], rec = api_check(d["kind"], d["name"]) if possible else (False, {})
+        d["mcu"] = d["mcu"] or str(rec.get("mcu_type") or "").lower()
+        d["registered_as"] = str(rec.get("firmware_version") or "")
+        named = d["section"].lower() in ("mcu cartographer", "mcu scanner")
+        d["choices"] = mcu_probes(d["mcu"]) if possible else []
+        d["probe"] = d["choices"][0] if len(d["choices"]) == 1 else ""
+        if d["choices"] == SAME_MCU:  # only the running firmware or the C36's own USB name tells these apart
+            d["probe"] = "c36" if probe_from_usb_name(d["name"]) == "c36" else probe_from_fw_name(d["firmware"])
+        d["rank"] = ("no" if not d["choices"] else "match" if d["api"] else "no" if d["section"].lower() == "mcu"
+                     else "likely" if d["app"] == "Cartographer" or named or "cartographer" in d["firmware"].lower()
+                     else "unknown")
+        v = re.search(r"\d+\.\d+\.\d+", d["firmware"])
+        d["current_fw"] = v.group(0) if v and "cartographer" in d["firmware"].lower() else ""
+        return d
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        devices = list(pool.map(judge, devices))
+    devices.sort(key=lambda d: ("match", "likely", "unknown", "no").index(d["rank"]))
+    return {"devices": devices, "notes": notes, "can_interfaces": sorted(ifaces), "dfu": dfu_device(),
+            "api_down": any(d["api"] is None for d in devices)}
+
+
 def plugin_version():
     raw = ""
     if os.access(KLIPPY_PY, os.X_OK):
@@ -434,6 +603,10 @@ def detect():
     elif ident["canbus"] and api_device(
             "%s/q/uuid/%s?update=1" % (API_ROOT, quote(ident["canbus"]))) is not None:
         probe, via = "v4", "api_uuid"
+    elif generic or usb_scan == "katapult":  # its name says Klipper or Katapult: ask by chip serial
+        known, _ = api_check("usb", ident["serial"])
+        if known:
+            probe, via, generic = probe_from_usb_name(ident["serial"]) or "v4", "api_usb", False
 
     kind = "scanner" if ident["section"] == "scanner" else "cartographer"
     res = moonraker("/printer/objects/query?mcu%20" + kind)
@@ -482,9 +655,10 @@ def detect():
     elif ident["serial"]:
         protocol = "USB"
 
+    missing = bool(not ident["canbus"] and ident["serial"].startswith("/") and not os.path.exists(ident["serial"]))
     raw, triplet = plugin_version()
     return {
-        "probe": probe, "choices": choices, "probe_named": bool(named), "via": via, "protocol": protocol,
+        "missing": missing, "probe": probe, "choices": choices, "probe_named": bool(named), "via": via, "protocol": protocol,
         "can_speed": can_speed, "can_speed_assumed": assumed,
         "canbus_uuid": normalize_uuid(ident["canbus"]), "serial": ident["serial"],
         "device_name": device_name(ident["serial"]),
@@ -689,6 +863,7 @@ def usb_enter_katapult(job, carto, allow_existing, probe=""):
     scripts = os.path.join(KLIPPER_DIR, "scripts")
     if not os.path.isdir(scripts):
         raise JobError("Missing Klipper scripts directory: %s" % scripts)
+    before = set(by_id("katapult"))
     job.log("Entering bootloader (%s) ..." % os.path.basename(carto))
     if job.run([KLIPPY_PY, "-c", "import sys, flash_usb as u; u.enter_bootloader(sys.argv[1])", carto],
                cwd=scripts) != 0:
@@ -698,8 +873,9 @@ def usb_enter_katapult(job, carto, allow_existing, probe=""):
     serial = re.escape(carto.rsplit("_", 1)[-1])
     for i in range(1, 31):
         time.sleep(1)
-        # Katapult keeps the chip serial: prefer this probe, accept any Katapult device after 5 s
-        found = by_id("katapult.*" + serial) or (by_id("katapult") if i >= 5 else [])
+        # Katapult keeps the chip serial: prefer this probe, accept a newly appeared Katapult device
+        # after 5 s, but never a board that was already waiting in Katapult
+        found = by_id("katapult.*" + serial) or ([d for d in by_id("katapult") if d not in before] if i >= 5 else [])
         if found:
             return found[0]
     raise JobError("No Katapult device appeared after 30 seconds.")
@@ -729,18 +905,21 @@ def job_flash(job, p):
     tool = resolve_flash_tool(job)
 
     if protocol == "USB":
-        # A generically named device (6.3.0 firmware) is only used when the page sends it back
-        # after the user confirmed it, and only while it is still plugged in under that name
-        generic = str(p.get("generic_device") or "")
-        if generic:
-            carto = [d for d in by_id(RE_GENERIC_USB)
-                     if is_generic_usb(d) and os.path.basename(d) == os.path.basename(generic)]
+        # The page names the exact device the user confirmed; nothing else may be flashed in its place
+        name = os.path.basename(str(p.get("device") or ""))
+        if name:
+            carto = [d for d in by_id("") if os.path.basename(d) == name]
             if not carto:
-                raise JobError("%s is no longer connected. Nothing was flashed." % os.path.basename(generic))
-            job.log("Flashing the device confirmed as the probe: %s" % carto[0])
+                raise JobError("%s is no longer connected. Nothing was flashed." % name)
+            if probe not in mcu_probes(usb_mcu(name) or "none"):
+                raise JobError("%s does not have a Cartographer %s's processor. Nothing was flashed." % (name, probe.upper()))
+            job.log("Flashing the device you confirmed as the probe: %s" % carto[0])
         else:
             carto = by_id("cartographer")
-        dev = usb_enter_katapult(job, carto[0] if carto else "", bool(p.get("allow_katapult")), probe)
+        if name and re.search("katapult|canboot", name, re.I):
+            dev = carto[0]
+        else:
+            dev = usb_enter_katapult(job, carto[0] if carto else "", bool(p.get("allow_katapult")), probe)
         run_flash_tool(job, tool, firmware, ["-d", dev])
         # The page shows the new serial path (it is what goes in the Klipper config after a CAN -> USB switch)
         found = []
@@ -1020,6 +1199,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_file(os.path.join(RESOURCES, "%s.%s" % m.groups()), "image/" + m.group(2))
             if url.path == "/api/detect":
                 return self.send_json(detect())
+            if url.path == "/api/devices":
+                return self.send_json(list_devices())
             if url.path == "/api/firmware":
                 probe, protocol, speed = check_link(q)
                 raw, version = plugin_version()

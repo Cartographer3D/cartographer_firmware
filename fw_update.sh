@@ -412,7 +412,8 @@ for path in sys.argv[1:]:
                     current = m.group(1).lower()
                     in_block = has_section = True
                     continue
-                if s.startswith("["):
+                # "=====" ends the config copy in klippy.log; CONFIG_SERIAL=y further on is not a serial
+                if s.startswith(("[", "=====")):
                     in_block = False
                     continue
                 if not in_block or not s or s.startswith("#"):

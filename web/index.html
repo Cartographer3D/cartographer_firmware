@@ -79,6 +79,37 @@
   .choice .cta { margin-top: auto; align-self: flex-start; padding: 10px 18px; border-radius: 10px; background: var(--accent); color: var(--accent-ink); font-size: 15px; font-weight: 600; }
   .choice .cta.alt { background: #232936; border: 1px solid var(--line-strong); color: var(--text); }
 
+  /* home: one section per kind of job, the everyday one first and largest */
+  section.job { display: flex; flex-direction: column; gap: 16px; }
+  section.job + section.job { margin-top: 20px; padding-top: 36px; border-top: 1px solid var(--line-soft); }
+  section.job > header { display: flex; flex-direction: column; gap: 4px; }
+  section.job > header h3 { font-size: 22px; }
+  section.job > header p { color: var(--muted); font-size: 15px; }
+  button.choice.main { flex-direction: row; align-items: center; gap: 22px; min-height: 0; padding: 30px 28px; border-color: #35548a; background: linear-gradient(180deg, #1a2438, var(--card)); }
+  button.choice.main:hover { background: linear-gradient(180deg, #1d2a43, #1b2029); }
+  button.choice.main > span:nth-child(2), button.choice.row > span:nth-child(2) { flex: 1; min-width: 0; }
+  button.choice.main .ico { width: 60px; height: 60px; flex: none; } button.choice.main .ico svg { width: 28px; height: 28px; }
+  button.choice.main .cta, button.choice.row .cta { margin: 0; align-self: center; flex: none; }
+  button.choice.row { flex-direction: row; align-items: center; gap: 20px; min-height: 0; padding: 22px 28px; }
+  button.choice.row .ico { flex: none; background: var(--warn-soft); color: var(--warn-text); }
+  button.choice.swap { min-height: 0; gap: 16px; padding: 24px 28px; }
+  button.choice.swap .cta { margin-top: 4px; }
+  .route { display: flex; align-items: center; gap: 12px; font-family: var(--mono); font-size: 18px; font-weight: 500; color: var(--violet-text); }
+  .route b { font-weight: 500; padding: 5px 14px; border-radius: 9px; background: var(--violet-soft); }
+
+  /* devices found on USB and CAN when the probe itself was not */
+  .devs { display: flex; flex-direction: column; gap: 10px; }
+  label.dev { cursor: pointer; display: flex; gap: 14px; align-items: flex-start; padding: 16px; border-radius: 12px; background: var(--well); border: 1.5px solid var(--line); }
+  label.dev:has(input:checked) { background: var(--accent-soft); border-color: var(--accent); }
+  label.dev.no { cursor: not-allowed; opacity: .62; }
+  label.dev input { margin-top: 3px; }
+  label.dev > span { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; }
+  label.dev .id { font-family: var(--mono); font-size: 14px; overflow-wrap: anywhere; }
+  label.dev small { font-size: 14px; color: var(--muted); } label.dev:has(input:checked) small { color: #b6bfcc; }
+  .tag { align-self: flex-start; padding: 2px 10px; border-radius: 999px; font-size: 13px; font-weight: 600; background: #262c37; color: var(--text-2); }
+  .tag.match { background: var(--ok-soft); color: var(--ok-text); } .tag.likely { background: var(--accent-soft); color: var(--accent-text); }
+  .tag.unknown { background: var(--warn-soft); color: var(--warn-text); }
+
   dl.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px 24px; margin: 0; font-size: 15px; }
   dl.facts dt { color: var(--muted); } dl.facts dd { margin: 0; overflow-wrap: anywhere; }
   dl.tiles { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; font-family: var(--mono); font-size: 13px; }
@@ -95,6 +126,7 @@
   .chips small { font-family: var(--sans); font-size: 12px; font-weight: 500; color: var(--muted); }
   .chips small.new { color: var(--accent-text); font-weight: 600; }
   .opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .opts > label.opt:only-child { max-width: 420px; }
   label.opt { cursor: pointer; display: flex; flex-direction: column; gap: 6px; padding: 16px; border-radius: 12px; background: var(--well); border: 1.5px solid var(--line); }
   label.opt:has(input:checked) { background: var(--accent-soft); border-color: var(--accent); }
   label.opt > span:first-child { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; }
@@ -117,6 +149,7 @@
   button.btn.wide { width: 100%; }
   button.btn:disabled { opacity: .4; cursor: not-allowed; filter: none; }
   :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+  h2:focus-visible { outline: none; }  /* focused by script for screen readers, not a control */
 
   .note { display: flex; gap: 14px; align-items: flex-start; padding: 16px 18px; border-radius: 12px; font-size: 15px; background: var(--accent-soft); border: 1px solid #2c4470; color: #cfe0ff; }
   .note svg { flex: none; margin-top: 1px; }
@@ -160,6 +193,8 @@
   @media (max-width: 600px) {
     h2, main.home h2 { font-size: 28px; } main.home { padding-top: 36px; }
     .brand img { height: 40px; } .card { padding: 20px; }
+    button.choice.main, button.choice.row { flex-direction: column; align-items: flex-start; gap: 16px; padding: 22px; }
+    button.choice.main .cta, button.choice.row .cta { align-self: stretch; text-align: center; }
     dl.facts { grid-template-columns: minmax(0, 1fr); gap: 2px; } dl.facts dd { margin-bottom: 10px; }
     ol.steps li:not(.now) span { display: none; } ol.steps li:not(.now) { padding-right: 8px; }
   }
@@ -211,7 +246,7 @@ const FLOWS = {
 let S = {};
 const isSwitch = () => S.flow === "switch" || S.flow === "tousb";
 const baud = n => Number(n).toLocaleString("en");
-// Radio cards for "which probe?", each with a photo where there is one (none yet for the C36)
+// Radio cards for "which probe?", each with a photo where there is one
 const PHOTOS = ["v3", "v4", "c36"];
 const probeOpts = (cur, list = ["v3", "v4", "c36"]) => `<div class="opts">${list.map(v => `<label class="opt"><span><input type="radio" name="probe" value="${v}"${cur === v ? " checked" : ""}>Cartographer ${v.toUpperCase()}</span>${PHOTOS.includes(v) ? `<img src="/resources/${v}.webp" alt="Photo of a Cartographer ${v.toUpperCase()} probe" loading="lazy">` : ""}</label>`).join("")}</div>`;
 
@@ -282,20 +317,23 @@ function home() {
   S = {};
   show(`
     ${head("What would you like to do?", "Flash your Cartographer probe straight from the browser. You confirm every step before anything is written to the probe.")}
-    <div class="choices">
-      <button class="choice" id="go-update"><span class="ico">${ICON.down}</span>
-        <span><strong>Update probe firmware</strong><span class="desc">Finds the probe in your Klipper config and flashes the version you pick, newer or older.</span></span>
-        <span class="cta">Start update</span></button>
-      <button class="choice" id="go-switch"><span class="ico v">${ICON.swap}</span>
+    <section class="job"><header><h3>Update probe firmware</h3></header>
+      <button class="choice main" id="go-update"><span class="ico">${ICON.down}</span>
+        <span><strong>Install a newer or older version</strong><span class="desc">Finds your probe and flashes the version you pick. If it can't find the probe, it lists every device it can see. The connection stays as it is.</span></span>
+        <span class="cta">Start update</span></button></section>
+    <section class="job"><header><h3>Switch protocol</h3><p>Change how the probe talks to your printer. You will need to rewire it part-way through.</p></header>
+      <div class="choices">
+      <button class="choice swap" id="go-switch"><span class="route"><b>USB</b>${ICON.arrow}<b>CAN</b></span>
         <span><strong>Switch from USB to CAN</strong><span class="desc">For a V3, V4 or C36 plugged in by USB. Replaces its bootloader, then flashes CAN firmware once you have rewired it.</span></span>
         <span class="cta alt">Start switch</span></button>
-      <button class="choice" id="go-tousb"><span class="ico v">${ICON.swap}</span>
+      <button class="choice swap" id="go-tousb"><span class="route"><b>CAN</b>${ICON.arrow}<b>USB</b></span>
         <span><strong>Switch from CAN to USB</strong><span class="desc">For a V3, V4 or C36 on the CAN bus. Replaces its bootloader over CAN, then flashes USB firmware once you have plugged it in.</span></span>
         <span class="cta alt">Start switch</span></button>
-      <button class="choice" id="go-dfu"><span class="ico v">${ICON.chip}</span>
+      </div></section>
+    <section class="job"><header><h3>DFU mode</h3><p>The last resort, when nothing else can reach the probe.</p></header>
+      <button class="choice row" id="go-dfu"><span class="ico">${ICON.chip}</span>
         <span><strong>Recover a probe in DFU mode</strong><span class="desc">For a probe that no longer shows up after a failed or wrong flash. Rewrites the bootloader and firmware over USB.</span></span>
-        <span class="cta alt">Start recovery</span></button>
-    </div>`);
+        <span class="cta alt">Start recovery</span></button></section>`);
   on("#go-dfu", dfuStep);
   on("#go-tousb", () => { S.flow = "tousb"; toUsbStart(); });
   on("#go-update", () => { S.flow = "update"; detectStep(); });
@@ -305,7 +343,10 @@ function home() {
 $("#home").addEventListener("click", home);
 
 // Firmware 6.3.0 uses stock Klipper's USB name, which any STM32G431 board running Klipper shares
-const isGeneric = () => S.flow === "update" && !!(S.det && S.det.generic) && S.link.protocol === "USB";
+const isGeneric = () => S.flow === "update" && !S.picked && !!(S.det && S.det.generic) && S.link.protocol === "USB";
+// A device picked from the list that nothing identifies as a Cartographer
+const isUnproven = () => S.flow === "update" && !!S.picked && S.picked.rank === "unknown";
+const unprovenWarning = d => note("warn", `<strong>This might not be your probe.</strong><span>Nothing identifies <span class="mono">${esc(d.name)}</span> as a Cartographer${d.section ? `, and your Klipper config uses it as <code>[${esc(d.section)}]</code>` : ""}. Flashing probe firmware to another board, such as a toolhead board, will stop that board working.</span>`);
 const genericWarning = name => note("warn", `<strong>This might not be your probe.</strong><span>Its USB name, <span class="mono">${esc(name)}</span>, is the one Cartographer firmware 6.3.0 uses, but any other STM32G431 board running Klipper (a toolhead board, a mainboard) is named the same way. Flashing probe firmware to another board will stop that board working. Only flash if you are sure this device is your Cartographer.</span>`);
 
 /* ---------------------------------------------------------------- update: detect */
@@ -315,12 +356,12 @@ async function detectStep() {
   try { d = await api("/api/detect"); }
   catch (e) { show(`${head("Finding your probe")}${failBox(e, true)}`, 0); return on("#retry", detectStep); }
   if (S.flow !== "update") return;
-  S.det = d;
+  S.det = d; S.picked = null;
+  if (d.probe === "unknown" || d.protocol === "unknown" || d.missing) return devicesStep();
   S.link = { probe: d.probe, protocol: d.protocol, can_speed: d.can_speed, uuid: d.canbus_uuid,
              identifier: d.protocol === "CAN" ? d.canbus_uuid : d.device_name };
   S.current = d.current_fw;
 
-  const known = d.probe !== "unknown" && d.protocol !== "unknown";
   // V4 and C36 share a processor: unless the firmware named the probe, the user has to pick
   const unsure = d.choices.length > 0 && !d.probe_named;
   if (unsure) S.link.probe = "";
@@ -331,16 +372,14 @@ async function detectStep() {
     || (d.generic_count > 1 ? `${d.generic_count} devices under a generic Klipper name, none picked` : "No Cartographer or Katapult device");
   const link = d.protocol === "CAN" ? `CAN at ${esc(d.can_speed)} baud${d.can_speed_assumed ? " (assumed: Moonraker did not report the bus speed)" : ""}` : esc(d.protocol);
   show(`
-    ${head(known ? "Found a Cartographer " + esc(name) : "Your probe could not be identified",
-           known ? "Check these details match your printer before going on." : "Nothing will be flashed until the probe type and its connection are known.")}
-    ${known ? "" : note("warn", `<span>Check that your Klipper config has an <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section with a <code>serial</code> or <code>canbus_uuid</code>, that Klipper has started at least once with it, and that Moonraker is running.</span>`)}
+    ${head("Found a Cartographer " + esc(name), "Check these details match your printer before going on.")}
     ${d.usb_scanned && d.usb_scan ? note("warn", `<span>Nothing in klippy.log or the Klipper config names a probe, so this one was found by looking at the USB devices plugged in${d.usb_scan === "katapult" ? ". It is sitting in the Katapult bootloader and can be flashed from there" : ""}. Check it is the probe you mean to flash.</span>`) : ""}
     ${d.generic ? genericWarning(d.device_name) : ""}
     ${!d.generic && d.generic_count > 1 ? note("warn", `<span>${d.generic_count} devices named <code>usb-Klipper_stm32g431…</code> are connected. One may be a Cartographer V4 on 6.3.0 firmware, but there is no telling which, so none was picked. Put the probe's <code>serial:</code> in <code>[mcu cartographer]</code>, then look again.</span>`) : ""}
     ${d.dfu ? note("warn", `<span>A device in DFU mode is connected (<span class="mono">${esc(d.dfu)}</span>). If that is your probe, it cannot take a normal update, but it can be recovered from here.</span>`) : ""}
     <div class="card"><dl class="facts">
-      <dt>Probe</dt><dd>${d.probe === "unknown" ? "Unknown" : esc(name) + (how ? `<span class="muted">, ${esc(how)}</span>` : "")}</dd>
-      <dt>Connection</dt><dd>${d.protocol === "unknown" ? "Unknown" : link}</dd>
+      <dt>Probe</dt><dd>${esc(name) + (how ? `<span class="muted">, ${esc(how)}</span>` : "")}</dd>
+      <dt>Connection</dt><dd>${link}</dd>
       ${d.canbus_uuid ? `<dt>CAN UUID</dt><dd class="mono">${esc(d.canbus_uuid)}</dd>` : ""}
       ${d.serial ? `<dt>Serial port</dt><dd class="mono">${esc(d.serial)}</dd>` : ""}
       <dt>Running firmware</dt><dd class="mono">${esc(d.current_fw || "Not reported")}</dd>
@@ -349,19 +388,88 @@ async function detectStep() {
       ${d.usb_scanned ? `<dt>USB devices</dt><dd>${usb}</dd><dt>DFU mode</dt><dd>${d.dfu ? "Device connected (0483:df11)" : "No device in DFU mode"}</dd>` : ""}
       <dt>Moonraker</dt><dd>${d.moonraker ? "Reachable" : "Not reachable"}</dd>
     </dl></div>
-    ${known && d.choices.length ? `<section class="card"><div class="group"><h4>Which probe is it?</h4>
+    ${d.choices.length ? `<section class="card"><div class="group"><h4>Which probe is it?</h4>
       <p class="muted small">${unsure ? "The V4 and the C36 have the same processor but need different firmware, and the running firmware does not say which this is."
         : `The running firmware calls itself a ${esc(name)}. Change this only if that is wrong, for example after the wrong firmware was flashed.`}</p>
       ${probeOpts(S.link.probe, d.choices)}</div></section>` : ""}
     <div class="actions">
-      ${known ? `<button class="btn" id="next"${S.link.probe ? "" : " disabled"}>Choose firmware</button>` : ""}
-      ${d.dfu ? `<button class="btn${known ? " quiet" : ""}" id="dfu">Recover the device in DFU mode</button>` : ""}
+      <button class="btn" id="next"${S.link.probe ? "" : " disabled"}>Choose firmware</button>
+      <button class="btn quiet" id="other">This is not my probe</button>
+      ${d.dfu ? `<button class="btn quiet" id="dfu">Recover the device in DFU mode</button>` : ""}
       <button class="btn quiet" id="retry">Look again</button>
     </div>`, 0);
   stage.querySelectorAll("input[name=probe]").forEach(r => r.addEventListener("change", e => { S.link.probe = e.target.value; $("#next", stage).disabled = false; }));
   on("#dfu", dfuStep);
   on("#next", () => firmwareStep(1));
+  on("#other", devicesStep);
   on("#retry", detectStep);
+}
+
+/* ---------------------------------------------------------------- update: pick from every device found */
+async function devicesStep() {
+  const det = S.det, rejected = det.probe !== "unknown" && det.protocol !== "unknown" && !det.missing;
+  const title = rejected ? "Choose your probe" : "Your probe was not found";
+  const why = rejected ? "" : det.missing ? `Your Klipper config names <span class="mono">${esc(det.device_name)}</span>, but no device with that name is plugged in.`
+    : det.protocol === "unknown" ? "Your Klipper config has no <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section with a <code>serial</code> or <code>canbus_uuid</code>, and no Cartographer was recognised on USB."
+    : "Your Klipper config names a probe, but nothing could tell which type it is.";
+  const lede = why || "These are all the devices found on USB and CAN.";
+  show(`${head(title, lede)}<div class="card">${busy("Listing USB and CAN devices and checking them with Cartographer3D…")}</div>`, 0);
+  let r;
+  try { r = await api("/api/devices"); }
+  catch (e) { show(`${head(title, lede)}${failBox(e, true)}`, 0); return on("#retry", devicesStep); }
+  if (S.flow !== "update") return;
+  const TAG = { match: "Registered Cartographer", likely: "Looks like a Cartographer", unknown: "Not recognised", no: "Not a Cartographer" };
+  const about = d => [
+    d.kind === "can" ? `CAN${d.iface ? ", " + d.iface : ""}` : "USB",
+    d.section ? `[${d.section}] in your Klipper config` : "",
+    d.app && d.app !== "Cartographer" ? `running ${d.app}` : "",
+    d.firmware ? `firmware ${d.firmware}` : "",
+    d.rank === "match" ? (d.registered_as ? `registered with ${d.registered_as}` : "") : "",
+    d.rank === "no" ? (d.choices.length ? "your printer's main board" : d.mcu ? `its processor is ${d.mcu}` : "no STM32 processor in its name") : "",
+  ].filter(Boolean).join(" · ");
+  const pick = { i: -1, probe: "", speed: "" };
+  const draw = () => {
+    const d = r.devices[pick.i];
+    const usable = r.devices.some(x => x.rank !== "no");
+    show(`
+      ${head(title, lede)}
+      ${!r.devices.length ? note("warn", `<span>No USB serial or CAN devices were found at all. Check the probe's cable and that it has power, then look again.</span>`)
+        : note("warn", `<strong>Check before you pick: this list may not be right.</strong><span>It shows everything found, including boards that are not a probe. Flashing the wrong one will stop that board working. If you are not sure, unplug the probe, look again and see which entry disappears.</span>`)}
+      ${r.api_down ? note("", `<span>The Cartographer3D database could not be reached, so some devices could not be checked.</span>`) : ""}
+      ${r.devices.length ? `<section class="card"><h3>Which one is your probe?</h3>
+        <div class="devs">${r.devices.map((x, i) => `<label class="dev${x.rank === "no" ? " no" : ""}"><input type="radio" name="dev" value="${i}"${i === pick.i ? " checked" : ""}${x.rank === "no" ? " disabled" : ""}>
+          <span><b class="tag ${x.rank}">${TAG[x.rank]}</b><span class="id">${esc(x.name)}</span><small>${esc(about(x))}</small></span></label>`).join("")}</div>
+        ${usable ? `<p class="muted small">Each device is checked against Cartographer3D's database by its serial or CAN UUID. Not every probe is in it, so “Not recognised” does not prove a device is not a Cartographer.</p>` : ""}</section>` : ""}
+      ${r.notes.length ? `<p class="muted small">${r.notes.map(esc).join(" ")}</p>` : ""}
+      ${d && d.rank === "unknown" ? unprovenWarning(d) : ""}
+      ${d ? `<section class="card" id="which"><div class="group"><h4>Which probe is it?</h4>
+          ${d.choices.length === 1 ? `<p class="muted small">Only the ${esc(d.choices[0].toUpperCase())} has this processor.</p>` : d.choices.length === 2 ? `<p class="muted small">The V4 and the C36 have the same processor but need different firmware.</p>` : `<p class="muted small">Nothing says which type this is, so check the board against the photos.</p>`}
+          ${probeOpts(pick.probe, d.choices)}</div>
+        ${d.kind === "can" && !d.can_speed ? `<div class="group"><h4>What speed does your CAN bus run at?</h4>
+          <div class="opts">${["1000000", "500000", "250000"].map(s => `<label class="opt"><span><input type="radio" name="speed" value="${s}"${s === pick.speed ? " checked" : ""}>${baud(s)} baud</span></label>`).join("")}</div></div>` : ""}
+      </section>` : ""}
+      ${r.dfu ? note("warn", `<span>A device in DFU mode is connected (<span class="mono">${esc(r.dfu)}</span>). If that is your probe, it cannot take a normal update, but it can be recovered from here.</span>`) : ""}
+      <div class="actions">
+        ${usable ? `<button class="btn" id="next"${d && pick.probe && (d.kind === "usb" || pick.speed) ? "" : " disabled"}>Choose firmware</button>` : ""}
+        ${r.dfu ? `<button class="btn quiet" id="dfu">Recover the device in DFU mode</button>` : ""}
+        <button class="btn${usable ? " quiet" : ""}" id="retry">Look again</button>
+      </div>`, 0);
+    // Redrawing must not lose the reader's place, or the keyboard focus on the option just chosen
+    const redraw = sel => { const y = window.scrollY; draw(); window.scrollTo({ top: y }); const el = $(sel, stage); if (el) el.focus({ preventScroll: true }); };
+    stage.querySelectorAll("input[name=dev]").forEach(x => x.addEventListener("change", e => {
+      pick.i = +e.target.value; pick.probe = r.devices[pick.i].probe; pick.speed = r.devices[pick.i].can_speed; redraw("input[name=dev]:checked"); }));
+    stage.querySelectorAll("input[name=probe]").forEach(x => x.addEventListener("change", e => { pick.probe = e.target.value; redraw("input[name=probe]:checked"); }));
+    stage.querySelectorAll("input[name=speed]").forEach(x => x.addEventListener("change", e => { pick.speed = e.target.value; redraw("input[name=speed]:checked"); }));
+    on("#dfu", dfuStep);
+    on("#retry", detectStep);
+    on("#next", () => {
+      const can = d.kind === "can";
+      S.picked = d; S.sel = null; S.current = d.current_fw;
+      S.link = { probe: pick.probe, protocol: can ? "CAN" : "USB", can_speed: can ? pick.speed : "", uuid: can ? d.id : "", identifier: d.name, iface: d.iface };
+      firmwareStep(1);
+    });
+  };
+  draw();
 }
 
 /* ---------------------------------------------------------------- shared: choose firmware */
@@ -376,7 +484,7 @@ async function firmwareStep(step) {
   if (!versions.length) {
     return show(`${head(title)}${note("warn", `<span>firmware_list.csv has no firmware for a ${what}.</span>`)}`, step);
   }
-  S.sel = S.sel || { version: versions[0].version, kind: "full", iface: "can0" };
+  S.sel = S.sel || { version: versions[0].version, kind: "full", iface: L.iface || "can0" };
   if (!versions.some(v => v.version === S.sel.version)) S.sel.version = versions[0].version;
   const blurb = { full: "Best for most Raspberry Pi and PC hosts.", lite: "For slower hosts: Pi 2 class boards, Creality K1 or Qidi, where Full can overload the bus or CPU." };
   const speed = Number(L.can_speed) >= 1e6 ? Number(L.can_speed) / 1e6 + "M" : Number(L.can_speed) / 1e3 + "K";
@@ -429,7 +537,8 @@ async function firmwareStep(step) {
 
 /* ---------------------------------------------------------------- shared: review */
 async function reviewStep(step) {
-  const L = S.link, sw = isSwitch(), tousb = S.flow === "tousb", dfu = S.flow === "dfu", generic = isGeneric();
+  const L = S.link, sw = isSwitch(), tousb = S.flow === "tousb", dfu = S.flow === "dfu", generic = isGeneric(), unproven = isUnproven();
+  const doubtful = generic ? S.det.device_name : unproven ? S.picked.name : "";
   const printer = (await refreshPill()) || { printing: false };
   show(`
     ${head(sw ? "Check, then replace the bootloader" : "Check, then flash",
@@ -444,6 +553,7 @@ async function reviewStep(step) {
         <dt>File</dt><dd class="mono">${esc(S.sel.file)}</dd>
         <dt>Connection</dt><dd>${L.protocol === "CAN" ? `CAN at ${esc(L.can_speed)} baud${dfu ? "" : ` on <span class="mono">${esc(S.sel.iface)}</span>`}` : "USB"}${sw ? " (after the switch)" : dfu ? " (once flashed)" : ""}</dd>
         ${dfu ? `<dt>Device</dt><dd class="mono">${esc(S.dfuDevice)}</dd><dt>Method</dt><dd>dfu-util, combined Katapult + Cartographer image</dd>` : ""}
+        ${S.picked && L.protocol === "USB" ? `<dt>Device</dt><dd class="mono">${esc(S.picked.name)}</dd>` : ""}
         ${L.uuid ? `<dt>CAN UUID</dt><dd class="mono">${esc(L.uuid)}</dd>` : ""}
         ${tousb ? `<dt>On CAN now</dt><dd><span class="mono">${esc(S.sw.uuid)}</span> on <span class="mono">${esc(S.sw.iface)}</span></dd>` : ""}
       </dl>
@@ -451,9 +561,9 @@ async function reviewStep(step) {
     ${tousb ? note("warn", `<span>Klipper will lose its connection to the probe as soon as the bootloader is replaced, and stays that way until the switch is finished and your config is updated.</span>`) : ""}
     ${dfu ? note("", `<strong>If something goes wrong</strong><span>Put the probe back in DFU mode and run the recovery again. DFU mode is built into the processor and cannot be overwritten.</span>`)
           : note("", `<strong>If something goes wrong</strong><span>A probe with the wrong firmware can almost always be recovered by putting it in DFU mode and flashing the correct file. Entering DFU can take several attempts and needs a USB cable between this host and the probe.</span>`)}
-    ${generic ? genericWarning(S.det.device_name) : ""}
+    ${generic ? genericWarning(S.det.device_name) : unproven ? unprovenWarning(S.picked) : ""}
     <label class="check"><input type="checkbox" id="ack">I have read the details above and they match my printer.</label>
-    ${generic ? `<label class="check"><input type="checkbox" id="ack-generic">I am sure <span class="mono">${esc(S.det.device_name)}</span> is my Cartographer probe, not another board.</label>` : ""}
+    ${doubtful ? `<label class="check"><input type="checkbox" id="ack-generic">I am sure <span class="mono">${esc(doubtful)}</span> is my Cartographer probe, not another board.</label>` : ""}
     <div class="actions">
       <button class="btn" id="go" disabled>${sw ? "Replace the bootloader" : "Flash firmware"}</button>
       <button class="btn quiet" id="back">Back</button>
@@ -515,8 +625,8 @@ function flashStep(allowKatapult) {
   const L = S.link, sw = isSwitch();
   runJob({ action: "flash", probe: L.probe, protocol: L.protocol, can_speed: L.can_speed, version: S.sel.version, kind: S.sel.kind,
            can_interface: S.sel.iface, uuid: L.uuid, allow_katapult: allowKatapult,
-           // only reached through the review step, where a generic device has its own confirmation
-           generic_device: isGeneric() && !allowKatapult ? S.det.serial : "" },
+           // the exact USB device confirmed in the review step, so no other one can be flashed in its place
+           device: S.flow !== "update" || L.protocol !== "USB" || allowKatapult ? "" : S.picked ? S.picked.id : /\/by-id\//.test(S.det.serial) ? S.det.serial : "" },
     sw ? 4 : 2, "Flashing firmware " + S.sel.version, sw ? "Finish" : "Continue", finishStep,
     (e, after) => {
       if (e.code !== "katapult_only") return;
@@ -545,7 +655,9 @@ async function finishStep(job) {
       : sw ? `<section class="card"><h3>Update your Klipper config</h3>
         <p>In the probe's <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section, replace the <code>serial:</code> line with:</p>
         ${cmd("canbus_uuid: " + L.uuid)}<p class="muted">Then save and restart Klipper from your printer's interface.</p></section>`
-      : `${(isGeneric() || (S.flow === "update" && L.protocol === "USB" && L.probe === "c36")) && dev && dev !== S.det.serial ? `<section class="card"><h3>Update your Klipper config</h3>
+      : `${S.picked ? `<section class="card"><h3>Check your Klipper config</h3>
+        <p>The probe was not found from your config, so make sure its <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section has this line before restarting Klipper:</p>
+        ${cmd(L.protocol === "CAN" ? "canbus_uuid: " + L.uuid : "serial: " + (dev || "/dev/serial/by-id/<usb-Cartographer_...>"))}</section>` : (isGeneric() || (S.flow === "update" && L.protocol === "USB" && L.probe === "c36")) && dev && dev !== S.det.serial ? `<section class="card"><h3>Update your Klipper config</h3>
         <p>The probe has a new USB name with this firmware. In its <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section, set this before restarting Klipper:</p>
         ${cmd("serial: " + dev)}</section>` : ""}<section class="card" id="restart"><h3>Restart Klipper firmware</h3>${busy("Checking whether the printer is busy…")}</section>`}
     <section class="card" id="report">
