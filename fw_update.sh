@@ -242,6 +242,28 @@ _find_by_id() {
     return 1
 }
 
+# Every /dev/serial/by-id/ path, one per line
+_list_by_id() {
+    local f
+    for f in /dev/serial/by-id/*; do
+        if [[ -e "$f" ]]; then printf '%s\n' "$f"; fi
+    done
+}
+
+# First device with processor $1 that is not in the earlier _list_by_id output $2 and is not in Katapult
+_find_new_by_id() {
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" && $'\n'"$2"$'\n' != *$'\n'"$f"$'\n'* ]] || continue
+        case "${f##*/}" in *[Kk]atapult* | *[Cc]an[Bb]oot*) continue ;; esac
+        if [[ "${f##*/}" == *"_$1"* ]]; then
+            printf '%s' "$f"
+            return 0
+        fi
+    done < <(_list_by_id)
+    return 1
+}
+
 # Firmware 6.3.0 shows up on USB under stock Klipper's name ("usb-Klipper_stm32g431xx_<serial>"),
 # so the name alone cannot tell a Cartographer V4 from any other STM32G431 board. Such a device
 # is offered, but only flashed after the user confirms it is the probe (FWU_GENERIC_USB=yes).
@@ -1643,6 +1665,10 @@ run_dfu_flash() {
     echo ""
     out="$(mktemp)"
     rc=0
+    # The probe has no by-id name in DFU mode: afterwards it is the one that is not in this list
+    local before mcu="stm32g4"
+    before="$(_list_by_id)"
+    if [[ "$DETECTED_PROBE" == v3 ]]; then mcu="stm32f042"; fi
     "${DFU_SUDO[@]}" dfu-util -d 0483:df11 -R -a 0 -s 0x08000000:leave -D "$fw_bin" 2>&1 | tee "$out" || rc=$?
     # ":leave" makes some chips drop off the bus before dfu-util reads the final status, which it
     # reports as an error even though the image is written; trust its own "downloaded" line.
@@ -1655,13 +1681,17 @@ run_dfu_flash() {
     rm -f "$out"
 
     echo ""
-    echo "${C_BOLD}  The image was written. Waiting for the probe to restart ...${C_RESET}"
     dev=""
-    for ((i = 0; i < 10; i++)); do
-        sleep 1
-        dev="$(_find_by_id '^usb-(Cartographer|katapult)' || true)"
-        [[ -n "$dev" ]] && break
-    done
+    if [[ "$FWU_PROTOCOL" == USB ]]; then
+        echo "${C_BOLD}  The image was written. Waiting for the probe to restart ...${C_RESET}"
+        for ((i = 0; i < 10; i++)); do
+            sleep 1
+            dev="$(_find_new_by_id "$mcu" "$before" || true)"
+            [[ -n "$dev" ]] && break
+        done
+    else
+        echo "${C_BOLD}  The image was written.${C_RESET}"
+    fi
     echo ""
     if [[ "$FWU_PROTOCOL" == USB ]]; then
         if [[ -n "$dev" ]]; then

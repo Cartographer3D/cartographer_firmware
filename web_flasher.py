@@ -1034,6 +1034,7 @@ def job_dfu(job, p):
                        "Run the command below in a terminal on the printer instead.", "needs_root")
     job.log("Device: %s" % devices[0])
     job.log(" ".join(prefix + cmd))
+    before = set(by_id(""))
     start = len(job.lines)
     code = job.run(prefix + cmd)
     # ":leave" makes some chips drop off the bus before dfu-util reads the final status, which it
@@ -1041,16 +1042,21 @@ def job_dfu(job, p):
     if code != 0 and not any("File downloaded successfully" in l for l in job.lines[start:]):
         raise JobError("dfu-util did not finish, so the probe has not been flashed correctly. "
                        "Leave it in DFU mode (or put it back) and try again.")
+    if protocol == "CAN":
+        job.log("The image was written. The probe now talks CAN, so it will not show up on USB.")
+        return
     job.log("The image was written. Waiting for the probe to restart ...")
+    # In DFU mode the probe had no by-id name, so it is the one that was not there before the flash;
+    # any other probe already plugged in is not it. Katapult may show up briefly before the firmware.
     found = []
     for _ in range(10):
         time.sleep(1)
-        found = by_id(r"^usb-(Cartographer|katapult)")
+        found = [d for d in by_id("_" + PROBE_MCU[probe]) if d not in before
+                 and not re.search("katapult|canboot", os.path.basename(d), re.I)]
         if found:
             break
     job.result = {"device": found[0] if found else ""}
-    job.log("The probe is back on USB as %s" % found[0] if found else
-            "No Cartographer device on USB (expected if you flashed CAN firmware).")
+    job.log("The probe is back on USB as %s" % found[0] if found else "The probe has not shown up on USB yet.")
 
 
 def job_plugin_upgrade(job, p):
