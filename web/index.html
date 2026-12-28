@@ -302,12 +302,16 @@ stage.addEventListener("click", async e => {
 });
 const on = (sel, fn) => { const el = $(sel, stage); if (el) el.addEventListener("click", fn); };
 
+// What the page says when Moonraker answers but Klipper is not ready
+const KLIPPER = { startup: "Klipper still connecting", disconnected: "Klipper not running", shutdown: "Klipper shut down", error: "Klipper has an error" };
 async function refreshPill() {
   const pill = $("#pill");
   let p;
   try { p = await api("/api/printer"); } catch (e) { pill.className = "pill"; pill.textContent = "Flasher not answering"; return; }
-  pill.className = "pill " + (!p.reachable ? "" : p.printing ? "warn" : "ok");
-  pill.textContent = !p.reachable ? "Moonraker not reachable" : p.printing ? "Print in progress" : "Printer connected, " + (p.state || "idle");
+  const trouble = KLIPPER[p.klipper];
+  pill.className = "pill " + (!p.reachable ? "" : p.printing || trouble ? "warn" : "ok");
+  pill.textContent = !p.reachable ? (p.klipper ? "Klipper not answering" : "Moonraker not reachable") : trouble || (p.printing ? "Print in progress" : "Printer connected, " + (p.state || "idle"));
+  pill.title = p.klipper === "startup" ? "Moonraker is running, but Klipper has not connected to all of its boards. Check the serial lines in printer.cfg." : "";
   return p;
 }
 setInterval(refreshPill, 15000);
@@ -386,7 +390,7 @@ async function detectStep() {
       <dt>Klipper plugin</dt><dd>${d.plugin.raw ? `cartographer3d-plugin <span class="mono">${esc(d.plugin.raw)}</span>` : "cartographer3d-plugin not found"}</dd>
       <dt>Config section</dt><dd class="mono">${d.section_files.length ? esc(d.section_files[0]) + (d.section_files.length > 1 ? ` (+${d.section_files.length - 1} more)` : "") : "Not found"}</dd>
       ${d.usb_scanned ? `<dt>USB devices</dt><dd>${usb}</dd><dt>DFU mode</dt><dd>${d.dfu ? "Device connected (0483:df11)" : "No device in DFU mode"}</dd>` : ""}
-      <dt>Moonraker</dt><dd>${d.moonraker ? "Reachable" : "Not reachable"}</dd>
+      <dt>Klipper</dt><dd>${!d.klipper ? "Moonraker not reachable" : esc(KLIPPER[d.klipper] || "Ready")}</dd>
     </dl></div>
     ${d.choices.length ? `<section class="card"><div class="group"><h4>Which probe is it?</h4>
       <p class="muted small">${unsure ? "The V4 and the C36 have the same processor but need different firmware, and the running firmware does not say which this is."
@@ -686,6 +690,13 @@ async function restartCard() {
   if (!p.reachable) {
     box.innerHTML = `${title}<p class="muted">Moonraker is not reachable from here. Run <code>FIRMWARE_RESTART</code> from your printer's console to start using the new firmware.</p>`;
     return;
+  }
+  if (p.klipper === "startup" || p.klipper === "disconnected") {
+    box.innerHTML = `${title}${note("warn", p.klipper === "startup"
+      ? `<strong>Klipper is still connecting to its boards.</strong><span>If this does not clear, a board in your config is missing or has the wrong <code>serial</code> or <code>canbus_uuid</code>. Correct it, then restart Klipper from your printer's interface.</span>`
+      : `<span>Klipper is not running. Start it from your printer's interface to use the new firmware.</span>`)}
+      <div class="actions"><button class="btn quiet" id="again">Check again</button></div>`;
+    return on("#again", restartCard);
   }
   box.innerHTML = `${title}
     ${p.printing

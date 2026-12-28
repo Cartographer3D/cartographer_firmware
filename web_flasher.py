@@ -190,13 +190,36 @@ def is_generic_usb(path):
     return bool(re.match(RE_GENERIC_USB, os.path.basename(path or "")))
 
 
+# Klipper cannot answer in these states: a question to it hangs until the request times out
+KLIPPER_SILENT = ("startup", "disconnected")
+
+
+def klipper_state():
+    """ready | startup | shutdown | error | disconnected, or "" when Moonraker itself does not answer."""
+    info = moonraker("/server/info")
+    if info is None:
+        return ""
+    return "disconnected" if info.get("klippy_connected") is False else info.get("klippy_state") or "ready"
+
+
+def klipper_objects(names):
+    """Status of these Klipper objects, or None if Klipper cannot answer."""
+    if klipper_state() in ("",) + KLIPPER_SILENT:
+        return None
+    return moonraker("/printer/objects/query?" + "&".join(urllib.parse.quote(n) for n in names))
+
+
 def print_state():
-    """Klipper print state from Moonraker: {reachable, state, printing}."""
-    res = moonraker("/printer/objects/query?print_stats")
+    """Print state from Moonraker: {reachable, klipper, state, printing}. Klipper only prints while it is
+    "ready"; if it is ready but the question fails, reachable is False so nothing is assumed."""
+    klipper = klipper_state()
+    if klipper and klipper != "ready":
+        return {"reachable": True, "klipper": klipper, "state": "", "printing": False}
+    res = moonraker("/printer/objects/query?print_stats") if klipper else None
     if res is None:
-        return {"reachable": False, "state": "", "printing": False}
+        return {"reachable": False, "klipper": klipper, "state": "", "printing": False}
     state = ((res.get("status") or {}).get("print_stats") or {}).get("state", "")
-    return {"reachable": True, "state": state, "printing": state in ("printing", "paused")}
+    return {"reachable": True, "klipper": klipper, "state": state, "printing": state in ("printing", "paused")}
 
 
 # --------------------------------------------------------------------------------------
@@ -495,7 +518,7 @@ def list_devices():
     "unknown", or "no" (it cannot be one: another processor, or the printer's main board)."""
     mcus = config_mcus()
     names = sorted({c["section"] for c in mcus})
-    res = moonraker("/printer/objects/query?" + "&".join(urllib.parse.quote(n) for n in names)) if names else None
+    res = klipper_objects(names) if names else None
     status = (res or {}).get("status") or {}
     ifaces = can_interfaces()
     printing = print_state()["printing"]
@@ -609,7 +632,7 @@ def detect():
             probe, via, generic = probe_from_usb_name(ident["serial"]) or "v4", "api_usb", False
 
     kind = "scanner" if ident["section"] == "scanner" else "cartographer"
-    res = moonraker("/printer/objects/query?mcu%20" + kind)
+    res = klipper_objects(["mcu " + kind])
     blob = json.dumps(res) if res is not None else ""
     freq = ""
     m = re.search(r'"CANBUS_FREQUENCY"\s*:\s*(\d+)', blob)
@@ -662,7 +685,7 @@ def detect():
         "can_speed": can_speed, "can_speed_assumed": assumed,
         "canbus_uuid": normalize_uuid(ident["canbus"]), "serial": ident["serial"],
         "device_name": device_name(ident["serial"]),
-        "current_fw": current, "moonraker": res is not None,
+        "current_fw": current, "klipper": klipper_state(),
         "klippy_log": ident["log"], "section_files": ident["section_files"],
         "usb_scanned": scanned, "usb_scan": usb_scan, "dfu": dfu,
         "generic": generic, "generic_count": generic_count,
@@ -1105,6 +1128,8 @@ def firmware_restart(abort_print):
     st = print_state()
     if not st["reachable"]:
         raise JobError("Moonraker is not reachable. Run FIRMWARE_RESTART from your printer's console.", "moonraker")
+    if st["klipper"] in KLIPPER_SILENT:
+        raise JobError("Klipper is not running or is still connecting to its boards, so it cannot be restarted from here.")
     if st["printing"] and not abort_print:
         raise JobError("A print is in progress (%s). Restarting will abort it." % st["state"], "printing")
     if moonraker("/printer/firmware_restart", method="POST") is None:
