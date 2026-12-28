@@ -545,7 +545,7 @@ async function finishStep(job) {
       : sw ? `<section class="card"><h3>Update your Klipper config</h3>
         <p>In the probe's <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section, replace the <code>serial:</code> line with:</p>
         ${cmd("canbus_uuid: " + L.uuid)}<p class="muted">Then save and restart Klipper from your printer's interface.</p></section>`
-      : `${isGeneric() && dev && dev !== S.det.serial ? `<section class="card"><h3>Update your Klipper config</h3>
+      : `${(isGeneric() || (S.flow === "update" && L.protocol === "USB" && L.probe === "c36")) && dev && dev !== S.det.serial ? `<section class="card"><h3>Update your Klipper config</h3>
         <p>The probe has a new USB name with this firmware. In its <code>[mcu cartographer]</code> or <code>[mcu scanner]</code> section, set this before restarting Klipper:</p>
         ${cmd("serial: " + dev)}</section>` : ""}<section class="card" id="restart"><h3>Restart Klipper firmware</h3>${busy("Checking whether the printer is busy…")}</section>`}
     <section class="card" id="report">
@@ -722,7 +722,7 @@ async function switchDevice() {
       <div class="actions"><button class="btn" id="retry">Look again</button></div>`, 0);
     return on("#retry", switchDevice);
   }
-  const pick = { probe: d.probe, speed: "" };
+  const pick = { probe: d.probe || d.suggested || "", speed: "" };
   const draw = () => {
     const speeds = pick.probe ? d.speeds[pick.probe] : [];
     if (!speeds.includes(pick.speed)) pick.speed = speeds[0] || "";

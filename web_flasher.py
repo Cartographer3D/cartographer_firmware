@@ -87,8 +87,10 @@ def deployer_path(probe, target):
 
 
 def probe_from_usb_name(name):
-    """v3 or v4 from the processor in a USB device name; "v4" may also be a C36."""
+    """c36 from its own USB name, else v3 or v4 from the processor in it; "v4" may also be a C36."""
     low = os.path.basename(name or "").lower()
+    if "cartographerc36_" in low:
+        return "c36"
     if "stm32f042" in low:
         return "v3"
     if "stm32g431" in low or "stm32g474" in low:
@@ -175,6 +177,12 @@ def by_id(pattern):
 # so the name alone cannot tell a Cartographer V4 from any other STM32G431 board. Such a device
 # is offered, but only flashed once the user has confirmed it is the probe.
 RE_GENERIC_USB = r"^usb-Klipper_stm32g431"
+
+
+def chip_serial(path):
+    """The chip serial at the end of a by-id name. It stays the same across firmware and Katapult."""
+    name = os.path.basename(path or "")
+    return name.rsplit("_", 1)[1] if name.startswith("usb-") and "_" in name else ""
 
 
 def is_generic_usb(path):
@@ -457,8 +465,11 @@ def detect():
 
     # choices: what the page lets the user pick from; probe_named: the firmware itself said which
     choices, named = [], ""
+    usb_c36 = probe_from_usb_name(ident["serial"]) == "c36"
+    if probe == "unknown" and usb_c36:
+        probe, via = "v4", "usb_name"
     if probe == "v4":
-        choices, named = SAME_MCU, probe_from_fw_name(fw_name)
+        choices, named = SAME_MCU, probe_from_fw_name(fw_name) or ("c36" if usb_c36 else "")
         probe = named or probe
 
     protocol, can_speed, assumed = "unknown", "", False
@@ -734,7 +745,7 @@ def job_flash(job, p):
         found = []
         for _ in range(10):
             time.sleep(1)
-            found = by_id(r"^usb-Cartographer_")
+            found = by_id(r"^usb-Cartographer(C36)?_.*" + re.escape(chip_serial(dev)))
             if found:
                 break
         job.result = {"device": found[0] if found else ""}
@@ -784,7 +795,7 @@ def job_deployer(job, p):
         time.sleep(5)
         job.log("Done. The probe now only answers on USB.")
     else:
-        carto = by_id(r"^usb-Cartographer_")
+        carto = by_id(r"^usb-Cartographer(C36)?_")
         if not carto:
             raise JobError("No Cartographer probe found on USB. Is it connected by USB?")
         named = probe_from_usb_name(carto[0])
@@ -859,8 +870,8 @@ JOBS = {"flash": job_flash, "deployer": job_deployer, "plugin_upgrade": job_plug
 
 def switch_device():
     """USB -> CAN: the probe on USB, its type, its CAN UUID when known, and the CAN speeds on offer."""
-    carto = by_id(r"^usb-Cartographer_")
-    out = {"device": carto[0] if carto else "", "probe": "", "uuid": "",
+    carto = by_id(r"^usb-Cartographer(C36)?_")
+    out = {"device": carto[0] if carto else "", "probe": "", "suggested": "", "uuid": "",
            "speeds": {pr: [sp for sp in ("1000000", "500000", "250000") if deployer_path(pr, sp)]
                       for pr in PROBES},
            "choices": list(PROBES)}
@@ -872,7 +883,9 @@ def switch_device():
             uuid = normalize_uuid((rec or {}).get("device_uuid"))
             out["uuid"] = uuid if RE_UUID.match(uuid) else ""
             if rec is not None or out["probe"]:
-                out["probe"], out["choices"] = "", SAME_MCU  # the USB name cannot tell V4 from C36
+                # Only a C36 has a USB name of its own; the user can still correct it
+                out["suggested"] = "c36" if out["probe"] == "c36" else ""
+                out["probe"], out["choices"] = "", SAME_MCU
     return out
 
 

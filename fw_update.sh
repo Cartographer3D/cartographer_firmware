@@ -646,6 +646,14 @@ detect_probe() {
         shopt -u nocasematch
     fi
 
+    # C36 firmware also has its own USB name (usb-CartographerC36_...)
+    if [[ "$FWU_PROBE_NAMED" != yes && ("$DETECTED_PROBE" == v4 || "$DETECTED_PROBE" == unknown) ]] &&
+        [[ "$(_probe_from_usb_name "${CARTO_SERIAL##*/}")" == c36 ]]; then
+        DETECTED_PROBE="c36"
+        FWU_PROBE_NAMED="yes"
+        FWU_V4_VIA="c36_usb_name"
+    fi
+
     # CAN vs USB from Klipper config (canbus_uuid wins over serial)
     FWU_PROTOCOL="unknown"
     FWU_CAN_SPEED=""
@@ -916,7 +924,11 @@ show_probe_detection() {
     case "$DETECTED_PROBE" in
         v4 | c36)
             if [[ "$FWU_PROBE_NAMED" == yes ]]; then
-                box_row "  ${DETECTED_PROBE^^} detected (from the name of its running firmware)."
+                if [[ "$FWU_V4_VIA" == c36_usb_name ]]; then
+                    box_row "  C36 detected (from its USB device name)."
+                else
+                    box_row "  ${DETECTED_PROBE^^} detected (from the name of its running firmware)."
+                fi
             else
                 box_row '  V4 or C36 detected. They have the same processor and the'
                 box_row '  running firmware does not say which; you will be asked.'
@@ -1386,13 +1398,15 @@ show_thanks_and_optional_stats() {
 # Flow 1: update the firmware on an installed probe
 # ----------------------------------------------------------------------------------------
 
-# A probe flashed from 6.3.0's generic USB name comes back as usb-Cartographer_..., which the
-# serial: line in the Klipper config has to follow.
+# A probe flashed from 6.3.0's generic USB name comes back as usb-Cartographer_..., and a C36 as
+# usb-CartographerC36_..., which the serial: line in the Klipper config has to follow.
 _report_new_usb_name() {
-    local dev="" i
+    local dev="" i serial=""
+    # The chip serial stays the same, so another probe on this host is not mistaken for this one
+    [[ "${CARTO_SERIAL##*/}" == usb-*_* ]] && serial="${CARTO_SERIAL##*_}"
     for ((i = 0; i < 10; i++)); do
         sleep 1
-        dev="$(_find_by_id '^usb-Cartographer_' || true)"
+        dev="$(_find_by_id "^usb-Cartographer(C36)?_.*${serial}" || true)"
         [[ -n "$dev" ]] && break
     done
     [[ -n "$dev" && "$dev" != "$CARTO_SERIAL" ]] || return 0
@@ -1455,7 +1469,9 @@ run_update() {
         echo "Flashing did not complete; see the messages above. Nothing has been reported."
         return 1
     fi
-    if [[ "$FWU_GENERIC_USB" == yes ]]; then _report_new_usb_name; fi
+    if [[ "$FWU_GENERIC_USB" == yes || ("$FWU_PROTOCOL" == USB && "$DETECTED_PROBE" == c36) ]]; then
+        _report_new_usb_name
+    fi
     offer_firmware_restart
     echo ""
     _pause
@@ -1698,10 +1714,12 @@ _deployer_for() {
     FWU_DEPLOYER="${_FW_ROOT}/${f}"
 }
 
-# Probe type from the MCU in a USB device name: prints v3, v4 (which may also be a C36) or nothing
+# Probe type from a USB device name: prints c36, v3, v4 (which may also be a C36) or nothing
 _probe_from_usb_name() {
     shopt -s nocasematch
-    if [[ "$1" == *stm32f042* ]]; then
+    if [[ "$1" == *CartographerC36_* ]]; then
+        echo c36
+    elif [[ "$1" == *stm32f042* ]]; then
         echo v3
     elif [[ "$1" == *stm32g431* || "$1" == *stm32g474* ]]; then
         echo v4
@@ -1807,7 +1825,7 @@ switch_to_can() {
     resolve_flash_tools || return 1
 
     echo "Detecting your Cartographer device..."
-    carto="$(_find_by_id '^usb-Cartographer_' || true)"
+    carto="$(_find_by_id '^usb-Cartographer(C36)?_' || true)"
     if [[ -z "$carto" ]]; then
         _err "No Cartographer probe found on USB ports!" "Is the probe connected via USB?"
         return 1
@@ -1822,6 +1840,9 @@ switch_to_can() {
         _show_v4_picture
         echo ""
         _ask_v4_or_c36
+    elif [[ "$DETECTED_PROBE" == c36 ]]; then
+        _ask "The device name says this is a Cartographer C36. Is that right? (y/n): "
+        [[ "$REPLY" == [Yy]* ]] || _ask_v4_or_c36
     elif [[ "$DETECTED_PROBE" == v3 ]]; then
         _ask "The device name says this is a Cartographer V3. Is that right? (y/n): "
         [[ "$REPLY" == [Yy]* ]] || DETECTED_PROBE="unknown"
@@ -2095,7 +2116,7 @@ switch_to_usb() {
     CARTO_SERIAL=""
     for ((i = 0; i < 10; i++)); do
         sleep 1
-        CARTO_SERIAL="$(_find_by_id '^usb-Cartographer_' || true)"
+        CARTO_SERIAL="$(_find_by_id '^usb-Cartographer(C36)?_' || true)"
         [[ -n "$CARTO_SERIAL" ]] && break
     done
     CARTO_CANBUS=""
