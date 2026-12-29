@@ -447,6 +447,10 @@ for path in sys.argv[1:]:
                 m = SERIAL.search(raw)
                 if m:
                     serial = m.group(1).split("#")[0].strip().strip('"').strip("'")
+                    # Preserve the MCU section for USB Moonraker queries.
+                    # CAN takes precedence when both identifiers are present.
+                    if not canbus:
+                        section = current
     except OSError:
         continue
     if has_section:
@@ -969,7 +973,8 @@ show_probe_detection() {
             if [[ "$FWU_V4_VIA" == usb_name ]]; then
                 box_row '  The USB device name reports MCU stm32f042x6.'
             else
-                box_row '  Moonraker reports MCU stm32f042x6 for [mcu cartographer].'
+                # Report the MCU section used for the Moonraker query.
+                box_row "  Moonraker reports MCU stm32f042x6 for [mcu ${CARTO_MCU_SECTION:-cartographer}]."
             fi
             ;;
         *)
